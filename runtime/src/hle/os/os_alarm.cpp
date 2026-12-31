@@ -508,3 +508,11 @@ extern "C" uint32_t RFLiIsWorking_HLE_800bd860()
 #if 0  // NSMBW: RFLiIsWorking is not linked into NSMBW (was MKW-only)
 PPC_NATIVE_OVERRIDE(800BD860, RFLiIsWorking_HLE_800bd860, uint32_t, (), ());
 #endif
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureAlarm(WiiBoundary& b) {
+    // The queue itself is in guest RAM. Never replace the queue inside a callback.
+    if(g_alarmProcessDepth!=0) b.reject();
+    b.add([] {return g_alarmProcessDepth==0;},[]() noexcept {});
+}

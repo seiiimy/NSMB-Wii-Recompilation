@@ -31,3 +31,14 @@ address_map_block = "P1"
 main_dol_sha256 = "51a2a8b0941e8fe3390404a9b2094e3c78246a999efa58fcc8a7c534c11d7b5b"
 fst_size = 0x8F68
 game_dir = "game-P1"
+
+# Experimental input profile for the supplied local dump. Cross-version verification pending.
+[E2]
+game_id = "SMNE01"
+revision = 2
+region = "E"
+display_name = "New Super Mario Bros. Wii (USA rev 2)"
+address_map_block = "E2"
+main_dol_sha256 = "0373b4dbffd7c9da9d27eb7257a7677877a3e33ceb81818bab1daa93560b9907"
+fst_size = 0x8B2C
+game_dir = "game-E2"

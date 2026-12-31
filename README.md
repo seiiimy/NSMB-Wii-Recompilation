@@ -1,3 +1,29 @@
+# NSMB Wii · VanillaDeluxe Online
+
+Fork de [WitherBlitz](https://github.com/WitherBlitz/NSMB-Wii-Recompilation) con menús de red integrados, código de [VanillaDeluxeGodot](https://github.com/seiiimy/VanillaDeluxeGodot) y compilación para USA Rev 2 en Windows.
+
+**Estado experimental.** Las partidas normales usan entradas confirmadas. La restauración de hilos y recursos gráficos sigue en desarrollo. El rollback completo, la sincronización entre dos equipos y los 60 FPS sostenidos a 720p están pendientes de validación en juego.
+
+### Compilar USA Rev 2
+
+Usa la carpeta DATA extraída de tu propia copia de SMNE01 Rev 2. Esta ruta no requiere Rev 1. Necesitas Python 3.11 o posterior, .NET SDK 8 y las herramientas y dependencias con la estructura del proyecto original. Elige un directorio de salida nuevo fuera del repositorio.
+
+```powershell
+python projects/nsmbw/tools/build_e2.py <DATA> <salida> <toolchain> <Dependencies>
+```
+
+Sustituye los cuatro argumentos por rutas locales. Los datos del disco y los guardados se mantienen fuera de este repositorio.
+
+### Pruebas aisladas
+
+Desde la raíz, con LLVM-MinGW en PATH, ejecuta `./tools/vd-tests/probar.ps1 -Repo .` en PowerShell para probar las continuaciones sin iniciar el juego. Las licencias de VanillaDeluxe y Monocypher se conservan en `runtime/third_party/vd`.
+
+---
+
+## Documentación original de WitherBlitz
+
+Las descargas y las instrucciones generales que siguen corresponden al proyecto original.
+
 # NSMB Wii Multiplayer Recompilation
 
 <p align="center">

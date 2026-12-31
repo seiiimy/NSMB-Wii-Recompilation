@@ -1,3 +1,4 @@
+#include "netplay/vd_effects.h"
 // NAND/ISFS HLE: the synchronous RVL NAND* library.
 //
 // Shared state and helpers live in nand_internal.h.
@@ -70,6 +71,7 @@ static bool RenameNoReplace(const std::filesystem::path& from,
                             const std::filesystem::path& to,
                             std::error_code& error) {
 #ifdef _WIN32
+    VDReplay::ExternalEffect vdSink72;
     if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
         error.clear();
         return true;
@@ -99,6 +101,7 @@ static bool RenameNoReplace(const std::filesystem::path& from,
 static bool PublishNoReplace(const std::filesystem::path& from, const std::filesystem::path& to,
                              bool isDirectory, std::error_code& error) {
     if (!isDirectory) {
+        VDReplay::ExternalEffect vdSink101;
         std::filesystem::create_hard_link(from, to, error);
         if (!error || error == std::errc::file_exists) {
             return !error;
@@ -112,6 +115,7 @@ static bool PublishNoReplace(const std::filesystem::path& from, const std::files
         error = existsEc ? existsEc : std::make_error_code(std::errc::file_exists);
         return false;
     }
+    VDReplay::ExternalEffect vdSink114;
     std::filesystem::rename(from, to, error);
     return !error;
 }
@@ -182,6 +186,7 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
             const std::filesystem::path tempPath = SafeTempPathFor(hostPath);
             if (DiscardStaleSafeTemp(tempPath)) {
                 std::error_code ec;
+                VDReplay::ExternalEffect vdSink184;
                 std::filesystem::copy_file(hostPath, tempPath,
                                            std::filesystem::copy_options::overwrite_existing, ec);
                 if (ec) {
@@ -320,6 +325,7 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         return NAND_RESULT_INVALID;
     }
 
+    VDReplay::ExternalEffect vdSink322;
     size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
     std::fflush(handle->file);
     return static_cast<int32_t>(bytesWritten);
@@ -469,6 +475,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
     }
 
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink471;
     std::filesystem::rename(srcHost, dstHost, ec);
     if (!ec) {
         return NAND_RESULT_OK;
@@ -493,6 +500,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
                               std::to_string(attempt);
             const auto candidate = dstDirectoryHost / name;
             scratchEc.clear();
+            VDReplay::ExternalEffect vdSink495;
             if (std::filesystem::create_directory(candidate, scratchEc)) {
                 scratchHost = candidate;
                 break;
@@ -512,6 +520,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
         const std::filesystem::path tempHost = scratchHost / srcName;
         const auto cleanupScratch = [&]() {
             std::error_code cleanupEc;
+            VDReplay::ExternalEffect vdSink514;
             std::filesystem::remove_all(scratchHost, cleanupEc);
             if (cleanupEc) {
                 LogNandError("NANDMove", "failed to clean up temporary directory '%s': %s",
@@ -521,9 +530,11 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
 
         std::error_code copyEc;
         if (sourceIsDirectory) {
+            VDReplay::ExternalEffect vdSink523;
             std::filesystem::copy(srcHost, tempHost,
                                   std::filesystem::copy_options::recursive, copyEc);
         } else {
+            VDReplay::ExternalEffect vdSink526;
             std::filesystem::copy_file(srcHost, tempHost, copyEc);
         }
 
@@ -546,6 +557,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
         cleanupScratch();
 
         std::error_code removeEc;
+        VDReplay::ExternalEffect vdSink548;
         std::filesystem::remove_all(srcHost, removeEc);
         if (!removeEc) {
             LogNandWarning("NANDMove", "used copy/remove fallback across mounts");
@@ -566,6 +578,7 @@ extern "C" int32_t NANDMove_HLE(uint32_t srcPathPtr, uint32_t dstPathPtr) {
             LogNandWarning("NANDMove", "preserving published directory copy after partial source removal");
         } else {
             std::error_code rollbackEc;
+            VDReplay::ExternalEffect vdSink568;
             std::filesystem::remove_all(dstHost, rollbackEc);
             if (rollbackEc) {
                 LogNandError("NANDMove", "failed to roll back destination '%s': %s",

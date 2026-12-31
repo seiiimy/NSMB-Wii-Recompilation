@@ -1,6 +1,17 @@
+#include "netplay/vd_os_return.h"
+#include "netplay/vd_io.h"
+#include "netplay/vd_effects.h"
 #include "frame_input.h"
 #include "gameplay_options.h"
 #include "det_hash.h"
+#include "netplay/vd_checkpoint.h"
+#include "netplay/vd_boundary.h"
+namespace AxDspHle {void CaptureAx(VDReplay::WiiBoundary&);}
+namespace OsHleInternal {extern std::atomic<bool> g_interrupts_enabled;extern std::atomic<uint32_t> g_interrupt_mask;}
+namespace VDReplay {void CaptureGx(WiiBoundary&);void CaptureNandQueue(WiiBoundary&);}
+#include "hle/audio/ax_dsp.h"
+#include <cstdlib>
+#include <memory>
 #include "timebase_contract.h"
 #include "det_clock.h"
 #include "hle_stubs.h"
@@ -639,6 +650,67 @@ void LogSceneChanges() {
             s_presentedXfbFrames.load(std::memory_order_relaxed));
 }
 
+// Opt-in local consistency check. Restored data stays isolated from the running
+// CPU, OS fibers and devices. The reference copy is released after five retraces.
+void TestVDHistory(CpuContext* ctx, uint32_t frame) {
+    static const bool enabled = std::getenv("NSMBW_VD_TEST_HISTORY") != nullptr;
+    if (!enabled || frame < 90 || frame > 94 || !ctx) return;
+    constexpr size_t a = Memory::kMem1Size, b = Memory::kMem2Size;
+    if (!Memory::Contains(0x80000000u,a) || !Memory::Contains(0x90000000u,b)) return;
+    struct Sample { CpuContext cpu; uint64_t ticks; FrameInput::Frame pads; };
+    struct Check {
+        VDReplay::History<Sample> history{4, 256u<<20};
+        Sample reference{};
+        std::vector<uint8_t> first;
+    };
+    static std::unique_ptr<Check> test;
+    if (frame == 90) test = std::make_unique<Check>();
+    if (!test) return;
+    AxDspHle::JoinMixWorker();
+    // Retain a local continuation only inside this parked callback. Across native
+    // switches only the detached RAM/CPU diagnostic below is allowed to rewind.
+    VDReplay::BoundaryScope scope;
+    VDReplay::WiiBoundary parked;
+    Fiber::GuestFiberManager::CaptureParked(parked);
+    VDReplay::CaptureAlarm(parked);
+    VDReplay::CaptureClock(parked);
+    VDReplay::CaptureSleep(parked);
+    VDReplay::CaptureFrameInput(parked);
+    VDReplay::CaptureKpad(parked);
+    VDReplay::CaptureWpad(parked);
+    VDReplay::CaptureVi(parked);
+    VDReplay::CaptureDma(parked);
+    AxDspHle::CaptureAx(parked);
+    VDReplay::CaptureGx(parked);
+    VDReplay::captureInterrupts(parked,OsHleInternal::g_interrupts_enabled,OsHleInternal::g_interrupt_mask);
+    VDReplay::CaptureNandQueue(parked);
+    if(!parked.valid()) RT_LOGF(RT_TAG_RUNTIME,"VD: no parked boundary at %u\n",frame);
+    Sample s{*ctx, DetClock::Now(), {}};
+    for (unsigned i=0;i<4;++i) s.pads[i] = FrameInput::Get(i);
+    auto* lo = Memory::GetPointer(0x80000000u,a);
+    auto* hi = Memory::GetPointer(0x90000000u,b);
+    if (frame==90) {
+        test->reference=s;
+        test->first.resize(a+b);
+        std::memcpy(test->first.data(),lo,a);
+        std::memcpy(test->first.data()+a,hi,b);
+    }
+    if (!test->history.save(frame,s,lo,a,hi,b)) {
+        RT_LOGF(RT_TAG_RUNTIME,"VD history: capture failed at %u\n",frame);
+        test.reset();
+        return;
+    }
+    if (frame==94) {
+        Sample restored{};
+        std::vector<uint8_t> bytes;
+        const bool ok = test->history.rewind(90) && test->history.read(90,restored,bytes)
+            && bytes==test->first && restored.ticks==test->reference.ticks
+            && std::memcmp(&restored.cpu,&test->reference.cpu,sizeof(CpuContext))==0;
+        RT_LOGF(RT_TAG_RUNTIME,"VD history: isolated 94 -> 90, RAM, CPU and ticks: %s\n",ok?"OK":"FAILED");
+        test.reset();
+    }
+}
+
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
     // which goes idle and calls ProcessTimerEvents again
@@ -701,6 +773,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     if (DetClock::Enabled()) {
         DetHash::OnRetrace(retraceValue);
         FrameInput::Latch(retraceValue);
+        TestVDHistory(ctx,retraceValue);
     }
 
     // Wake up threads sleeping on the VI retrace queue (VIWaitForRetrace).
@@ -1050,6 +1123,7 @@ uint64_t DvdReadNanosTotal();
 uint32_t DvdReadCount();
 
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
+    VDReplay::ExternalEffect vdSink;
     if (s_presentSequenceActive.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -1653,7 +1727,9 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
 
         do {
             cpu->gpr[3] = kViRetraceQueueAddr;
-            OSSleepThread_HLE_801aa9b8(cpu);
+            VDTranslated::OsReturn tail{VDTranslated::OsReturn::Retrace};
+            tail.retrace=retraceCount;tail.outerIrq=irqState;
+            VDTranslated::sleepWithReturn(cpu,tail);
 
             {
                 std::lock_guard<std::mutex> lock(g_viMutex);
@@ -1684,3 +1760,26 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
     ViSetR3(cpu, 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(801BCCF0, VIWaitForRetrace_HLE_801b99ec, (CpuContext* ctx), (ctx));
+
+void VDReplay::CaptureVi(WiiBoundary& b) {
+    std::lock_guard guard(g_viMutex);
+    b.add([frame=g_vi.retraceCount] {
+        std::lock_guard guard(g_viMutex);
+        return g_vi.retraceCount==frame;
+    },[saved=g_vi]() noexcept {
+        std::lock_guard guard(g_viMutex);
+        g_vi=saved;
+    });
+}
+
+bool VDTranslated::canResumeWait(const OsReturn& tail){
+    if(!tail.waiting()||!tail.sleeper||!tail.queue)return false;
+    // The queue unlink and the transition back to RUNNING must already have
+    // happened. An early wakeup must not complete VIWaitForRetrace.
+    uint16_t state=0;uint32_t queue=0;
+    if(!MemoryInline::TryReadGuestScalar(tail.sleeper+0x2c8u,state)||state!=2||
+       !MemoryInline::TryReadGuestScalar(tail.sleeper+0x2dcu,queue)||queue)return false;
+    if(tail.site==OsReturn::Sleep)return true;
+    std::lock_guard guard(g_viMutex);
+    return tail.queue==kViRetraceQueueAddr && tail.retrace!=g_vi.retraceCount;
+}

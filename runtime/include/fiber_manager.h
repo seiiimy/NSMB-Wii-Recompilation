@@ -28,6 +28,7 @@ struct CpuContext;
 // threads only switch at explicit yield points (OSSleepThread, OSYieldThread, ...), matching
 // Wii cooperative semantics exactly.
 
+namespace VDReplay { class WiiBoundary; }
 namespace Fiber {
 
 // Thread states matching guest OS
@@ -53,6 +54,7 @@ class GuestFiberManager {
 public:
     // Initialize the fiber system - must be called from main thread
     static void Initialize();
+    static void CaptureParked(VDReplay::WiiBoundary&);
     
     // Shutdown the fiber system
     static void Shutdown();

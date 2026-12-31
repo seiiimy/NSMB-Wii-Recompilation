@@ -357,6 +357,17 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/BtPassthrough.cmake")
 # a registration file is silently never compiled and never errors. The stale-glob
 # failure mode is worth far more than the milliseconds.
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
+if(WIN32)
+    add_library(nsmb_vd_online STATIC
+        third_party/vd/card.cpp third_party/vd/room.cpp third_party/vd/hub.cpp
+        third_party/vd/ports.cpp third_party/vd/secure.cpp third_party/vd/udp.cpp
+        third_party/vd/third_party/monocypher/monocypher.c)
+    target_compile_features(nsmb_vd_online PRIVATE cxx_std_17)
+    target_compile_definitions(nsmb_vd_online PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(nsmb_vd_online PUBLIC bcrypt ws2_32 iphlpapi)
+    set_source_files_properties(src/netplay/vd_online.cpp src/netplay/vd_replay.cpp PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 # The disc ID the game folder must carry: the translated code is baked in, so a build made from a
 # mod's patched code (projects/nsmbw/recomp-newer.yml, Newer is SMNE03) accepts that mod's disc;

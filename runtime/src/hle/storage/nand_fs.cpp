@@ -1,3 +1,4 @@
+#include "netplay/vd_effects.h"
 // NAND/ISFS HLE: redirects Wii NAND paths (for NSMBW, /title/00010000/534d4e45/data/...) to
 // <nand_root>\title\00010000\534d4e45\data\... on the host.
 
@@ -102,6 +103,7 @@ std::string HostPathText(const std::filesystem::path& path) {
 }
 
 FILE* NandFopen(const std::filesystem::path& path, const char* mode) {
+    VDReplay::ExternalEffect vdSink;
 #ifdef _WIN32
     const std::wstring wideMode(mode, mode + std::strlen(mode));
     return _wfopen(path.c_str(), wideMode.c_str());
@@ -112,11 +114,13 @@ FILE* NandFopen(const std::filesystem::path& path, const char* mode) {
 
 bool NandRemove(const std::filesystem::path& path) {
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink114;
     return std::filesystem::remove(path, ec) && !ec;
 }
 
 bool NandRename(const std::filesystem::path& from, const std::filesystem::path& to) {
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink119;
     std::filesystem::rename(from, to, ec);
     return !ec;
 }
@@ -227,6 +231,7 @@ static void CloneRiivolutionSaveIfNeeded(const std::filesystem::path& sourceHost
     CreateParentDirectories(redirectedHostPath);
 
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink229;
     std::filesystem::copy_file(sourceHostPath, redirectedHostPath,
                                std::filesystem::copy_options::skip_existing, ec);
     if (ec) {
@@ -399,6 +404,7 @@ bool SeedFaceLibResource(const std::filesystem::path& hostPath) {
 
     CreateParentDirectories(hostPath);
 
+    VDReplay::ExternalEffect vdSink401;
     std::ofstream out(hostPath, std::ios::binary);
     if (!out) {
         LogNandError("FaceLibSeed", "Failed to create %s", HostPathText(hostPath).c_str());
@@ -444,6 +450,7 @@ bool CreateDirectoryPath(const std::filesystem::path& path) {
     }
 
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink446;
     std::filesystem::create_directories(path, ec);
     return !ec || std::filesystem::is_directory(path, ec);
 }

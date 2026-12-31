@@ -1502,6 +1502,9 @@ int RuntimeMain(int argc, char** argv) {
             } else if (NetplaySession::LoadConfigFromEnvironment(netplay)) {
                 NetplaySession::Start(netplay);
             }
+            // The disc language determines which resources occupy guest RAM.
+            // A session uses the same Spanish assets on every peer, without writing Config.toml.
+            if (NetplaySession::Active()) RuntimeConfigFile::Mutable().language = "es";
             NetplaySession::SetStallHandler(&NetplayUi::OnSessionStall);
         }
         // Bluetooth passthrough: look for a USB Bluetooth adapter while the graphics start up. Knows by

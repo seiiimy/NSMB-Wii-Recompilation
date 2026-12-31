@@ -1,4 +1,8 @@
 #include "gpu.hpp"
+#include "vd_surface.hpp"
+#include "vd_bindings.hpp"
+#include "../gx/gx.hpp"
+#include "../gfx/texture.hpp"
 
 #include <array>
 #include <algorithm>
@@ -240,7 +244,13 @@ static void choose_gpu_compat() {
              mali ? "off (auto: ARM Mali; enable compatibility if broken)" :
              mobile ? "on (auto: unknown mobile GPU)" : "off (auto)";
   }
-  g_fastTev = gfx_flag("fasttev") || (intelD3D11 && !gfx_flag("nofasttev"));
+  // Use Aurora's reduced shader arithmetic on the UHD 630. Keep the full-precision
+  // path on other D3D12 adapters and honor the existing nofasttev override.
+  const bool uhd630 = g_backendType == wgpu::BackendType::D3D12 &&
+                      g_adapterInfo.vendorID == 0x8086 &&
+                      (contains_ignore_case(text(g_adapterInfo.device), "UHD Graphics 630") ||
+                       contains_ignore_case(text(g_adapterInfo.description), "UHD Graphics 630"));
+  g_fastTev = gfx_flag("fasttev") || ((intelD3D11 || uhd630) && !gfx_flag("nofasttev"));
   g_watchLightTextureReuse = intelD3D11;
   // HD 4600: with the 1816-pipeline seed the window stayed black for ~9 s at every start while the
   // driver compiled ~4700 shaders on four threads; held, the runtime shows a loading screen and
@@ -503,7 +513,9 @@ static TextureWithSampler create_depth_texture(uint32_t width, uint32_t height) 
   const auto format = g_graphicsConfig.depthFormat;
   const wgpu::TextureDescriptor textureDescriptor{
       .label = "Depth texture",
-      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
+               (surfaceDiagnostics() && g_graphicsConfig.msaaSamples==1 ?
+                  wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst : wgpu::TextureUsage::None),
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = format,
@@ -1359,3 +1371,77 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
   g_CopyBindGroup = create_copy_bind_group(present_source());
 }
 } // namespace aurora::webgpu
+
+namespace aurora::webgpu {
+using SceneBindings=DynamicBindings<gx::GXState>;
+struct SceneBackup {
+    SceneBindings bindings{gx::g_gxState};
+    bool present=g_presentSourceOverrideActive;
+    wgpu::BindGroup group=g_presentSourceOverrideBindGroup;
+    wgpu::Texture presented=g_presentSourceOverrideTexture;
+    wgpu::Extent3D dimensions=g_presentSourceOverrideSize;
+    wgpu::TextureFormat format=g_presentSourceOverrideFormat;
+    std::shared_ptr<SurfaceBackup> surfaces;
+    std::vector<std::weak_ptr<gfx::TextureRef>> targets;
+    uint64_t generation=0;
+};
+static std::mutex vdTargetLock;
+static std::vector<std::weak_ptr<gfx::TextureRef>> vdTargets;
+static uint64_t vdGeneration=0;
+void track_vd_target(const std::shared_ptr<gfx::TextureRef>& target){
+    if(!surfaceDiagnostics())return;
+    std::lock_guard guard(vdTargetLock);
+    if(vdTargets.size()>=256)
+        std::erase_if(vdTargets,[](const auto& x){return x.expired();});
+    vdTargets.emplace_back(target);
+    ++vdGeneration;
+}
+static bool vdReady(){
+    return surfaceDiagnostics() && g_initialized.load() && !g_deviceLost.load() &&
+           g_graphicsConfig.msaaSamples==1;
+}
+std::shared_ptr<SceneBackup> capture_vd_scene(){
+    if(!vdReady() || !wait_for_frame_worker_for(std::chrono::milliseconds(8)))return {};
+    std::lock_guard gpu(renderer_gpu_mutex());
+    std::lock_guard guard(vdTargetLock);
+    if(!vdReady())return {};
+    auto snap=std::make_shared<SceneBackup>();
+    std::vector<wgpu::Texture> targets;
+    for(auto& weak:vdTargets)if(auto t=weak.lock()){
+        snap->targets.push_back(weak);
+        targets.push_back(t->texture);
+    }
+    snap->generation=vdGeneration;
+    snap->surfaces=SurfaceBackup::save(g_device,g_frameBuffer.texture,g_depthBuffer.texture,targets,submit_staging_commands);
+    if(!snap->surfaces)return {};
+    return snap;
+}
+bool valid_vd_scene(const std::shared_ptr<SceneBackup>& snap){
+    if(!snap||!vdReady()||!wait_for_frame_worker_for(std::chrono::milliseconds(8)))return false;
+    std::lock_guard gpu(renderer_gpu_mutex());
+    std::lock_guard guard(vdTargetLock);
+    if(!vdReady())return false;
+    if(snap->generation!=vdGeneration){
+        // Untracked owners (readbacks, persistent patches) cannot be rolled back.
+        for(const auto& entry:vdTargets)if(auto t=entry.lock()){
+            const bool existed=std::any_of(snap->targets.begin(),snap->targets.end(),
+                [&](const auto& old){return old.lock()==t;});
+            if(!existed && !SceneBindings::owns(gx::g_gxState,t))return false;
+        }
+    }
+    for(const auto& weak:snap->targets)if(weak.expired())return false;
+    return snap->surfaces->valid(g_device,g_frameBuffer.texture,g_depthBuffer.texture);
+}
+// Called only after preflight with the producer parked and the frame worker joined.
+void restore_vd_scene(const std::shared_ptr<SceneBackup>& snap)noexcept{
+    std::lock_guard gpu(renderer_gpu_mutex());
+    if(!snap->surfaces->restore(g_device,g_frameBuffer.texture,g_depthBuffer.texture))
+        Log.fatal("VD: renderer changed during a parked surface restore");
+    gx::reset_static_texture_caches();
+    gx::clear_copy_texture_cache();
+    snap->bindings.restore(gx::g_gxState);
+    gx::g_gxState.pipelineStateGeneration=gx::next_gx_state_epoch();
+    if(snap->present)set_present_source_override(snap->group,snap->presented,snap->dimensions,snap->format);
+    else clear_present_source_override();
+}
+}

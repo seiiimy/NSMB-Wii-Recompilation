@@ -1,3 +1,4 @@
+#include "netplay/vd_effects.h"
 // NAND/ISFS HLE: the IOS_* device layer.
 //
 // Shared state and helpers live in nand_internal.h.
@@ -515,6 +516,7 @@ extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t 
         return ISFS_EINVAL;
     }
     
+    VDReplay::ExternalEffect vdSink517;
     size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
     std::fflush(handle->file);
     handle->position += static_cast<uint32_t>(bytesWritten);

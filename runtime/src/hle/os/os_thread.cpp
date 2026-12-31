@@ -1,3 +1,4 @@
+#include "netplay/vd_os_return.h"
 // Guest thread lifecycle HLE (fiber-backed) plus the thread-list/priority-queue
 // helpers shared with the scheduler.
 
@@ -455,7 +456,7 @@ extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext* ctx)
 
         if (::Memory::Read32(kSchedulerReschedCounterAddr) != 0) {
             cpu->gpr[3] = 0;
-            SelectThread_801a9c08(cpu);
+            VDTranslated::selectWithReturn(cpu,{VDTranslated::OsReturn::Cancel,irqState});
         }
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "OSCancelThread", e);
@@ -596,7 +597,7 @@ extern "C" void OSSuspendThread_HLE_801aa6a8(CpuContext* ctx)
 
             if (::Memory::Read32(kSchedulerReschedCounterAddr) != 0) {
                 cpu->gpr[3] = 0;
-                SelectThread_801a9c08(cpu);
+                VDTranslated::selectWithReturn(cpu,{VDTranslated::OsReturn::Suspend,irqState,static_cast<uint32_t>(suspendCount)});
             }
         }
 
@@ -697,7 +698,7 @@ extern "C" void OSResumeThread_HLE_801aa58c(CpuContext* ctx)
 
                 if (::Memory::Read32(kSchedulerReschedCounterAddr) != 0) {
                     cpu->gpr[3] = 0;
-                    SelectThread_801a9c08(cpu);
+                    VDTranslated::selectWithReturn(cpu,{VDTranslated::OsReturn::Resume,irqState,static_cast<uint32_t>(suspendCount)});
                 }
             }
         }

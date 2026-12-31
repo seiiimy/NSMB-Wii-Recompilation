@@ -51,6 +51,7 @@ public:
     int ReceiveFrom(Address& from, void* buffer, size_t capacity, int timeoutMs);
 
 private:
+    bool m_vd = false;
     intptr_t m_socket = -1;
     uint16_t m_port = 0;
     bool m_bound = false;

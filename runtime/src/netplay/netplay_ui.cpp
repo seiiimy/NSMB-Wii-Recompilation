@@ -1,4 +1,9 @@
 #include "netplay_ui.h"
+#include "netplay/vd_online.h"
+#include "netplay/vd_menu.h"
+#ifdef _WIN32
+#include <SDL3/SDL_clipboard.h>
+#endif
 
 #include "hle/gameplay_options.h"
 #include "hle/nsmbw_menu_settings.h"
@@ -1516,13 +1521,21 @@ void PressUpdate() {
     }
 }
 
+#ifdef _WIN32
+bool g_vdMode = false;
+#endif
 void DrawToggle(const Canvas& c) {
     DrawUpdate(c);
     // Under a message that returns to Couch (a failed update), the toggle still says Couch.
     const bool lan = g_ui.screen != Screen::None && g_ui.screen != Screen::Settings &&
                      !(g_ui.screen == Screen::Message && g_ui.afterMessage == Screen::None);
     Text(c, "Play:", kToggleX - kToggleW / 2 - 12, kToggleY, 24, 2, 0xFFFFFFFFu);
-    Button(c, lan ? "LAN" : "Couch", kToggleX, kToggleY, kToggleW, g_ui.toggleFocus && g_ui.topItem == 0, true,
+#ifdef _WIN32
+    const char* networkLabel = lan ? (g_vdMode ? "VD Online" : "LAN") : "Local / Online";
+#else
+    const char* networkLabel = lan ? "LAN" : "Couch";
+#endif
+    Button(c, networkLabel, kToggleX, kToggleY, kToggleW, g_ui.toggleFocus && g_ui.topItem == 0, true,
            g_ui.frame);
     // Settings: the pause window's own button (as in the pause window and the world map's menu), with a cog.
     PauseButton(c, 900, "", kGearX, kGearY, kGearW, 50, g_ui.toggleFocus && g_ui.topItem == 1, true);
@@ -3094,15 +3107,112 @@ void HandleSettingsInput(bool left, bool right, bool up, bool down, bool confirm
     }
 }
 
+#ifdef _WIN32
+
+std::string g_vdNotice;
+double g_vdUntil = 0;
+void VDNotice(std::string text) {
+    g_vdNotice = std::move(text);
+    g_vdUntil = ImGui::GetTime() + 3;
+}
+std::string VDPaste() {
+    char* raw = SDL_GetClipboardText();
+    std::string result;
+    if (raw && std::strlen(raw) <= 2048) result = raw;
+    SDL_free(raw);
+    return result;
+}
+void VDCopy(int place) {
+    const auto code = VDOnline::Card(place);
+    if (code.empty()) VDNotice("Preparando la conexión...");
+    else if (!SDL_SetClipboardText(code.c_str())) VDNotice("No se pudo copiar el código");
+    else VDNotice(place ? "Invitación copiada para J" + std::to_string(place + 1) : "Respuesta copiada");
+}
+#endif
+
+#ifdef _WIN32
+void VDAccept() {
+    VDNotice(VDOnline::Accept(VDPaste()) ? "Respuesta aceptada" : "Copia una respuesta válida.");
+}
+void VDButton(const Canvas& c, const std::string& label, int id, float x, float y,
+              float w, bool enabled = true) {
+    Button(c, label, x, y, w, g_ui.cursor == id, enabled, g_ui.frame, 23, 45);
+    if (enabled) AddHit(x, y, w, 50, id);
+}
+void VDGuest(const Canvas& c, bool joined) {
+    Window(c, 366, 558);
+    Title(c, "VD Online", 0, 130, 38);
+    Text(c, joined ? "Estás en la sala" : (VDOnline::Online() ? "Entrando en la sala..." : "Conectando..."),
+         0, 76, 25, 1, 0xFFF0B0FFu);
+    Text(c, joined ? "El anfitrión iniciará la partida." : "Copia y envía tu respuesta al anfitrión.", 0, 34, 21);
+    const bool ready = VDOnline::Ready();
+    Text(c, ImGui::GetTime() < g_vdUntil ? g_vdNotice : ready ? "F9   Copiar respuesta" : "Buscando rutas de red...",
+         0, -27, 20, 1, 0xC8D2E6FFu);
+    VDButton(c, "Copiar respuesta", 0, -121, -109, 248, ready);
+    VDButton(c, "Salir", 1, 137, -109, 190);
+}
+void VDHost(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
+    const int guests = std::clamp(int(lobby.maxPlayers) - 1, 1, 3);
+    Window(c, 418, 572);
+    Title(c, "Sala privada", 0, 164, 34);
+    Text(c, std::to_string(lobby.members.size()) + " / " + std::to_string(guests + 1) + " jugadores", 0, 126, 20);
+    for (int i = 0; i <= guests; ++i) {
+        const auto it = std::find_if(lobby.members.begin(), lobby.members.end(),
+            [i](const auto& member){ return member.slot == i; });
+        const float x = i % 2 ? 126.0f : -126.0f;
+        const float y = 94.0f - 27.0f * (i / 2);
+        const bool filled = it != lobby.members.end();
+        std::string label = std::to_string(i+1) + "  " + (filled ? it->name : "Esperando...");
+        Assets& a = GetAssets();
+        float size = 19;
+        if (GameLayout::FontReady(a.message.get())) {
+            const float width = GameLayout::MeasureText(*a.message, Utf16(label), size);
+            if (width > 222) size *= 222 / width;
+        }
+        Text(c, label, x, y, size, 1, filled ? 0xFFFFFFFFu : 0xC8D2E6FFu);
+    }
+    const bool ready = VDOnline::Ready();
+    const float step = guests == 3 ? 167.0f : 229.0f;
+    for (int i = 0; i < guests; ++i) {
+        VDButton(c, "Invitar " + std::to_string(i+2), i, (i - (guests-1)*0.5f)*step, 22, step-10, ready);
+    }
+    VDButton(c, "Pegar respuesta", guests, 0, -37, 290, ready);
+    std::string note = "Copia una invitación distinta para cada amigo.";
+    if (!ready) note = "Preparando la conexión...";
+    else if (g_ui.cursor == guests) note = "Copia la respuesta que te envió tu amigo.";
+    else if (g_ui.cursor > guests) note = lobby.members.size() < 2 ? "Falta otro jugador." : "Inicia cuando estén todos.";
+    if (!lobby.message.empty()) note = lobby.message;
+    if (ImGui::GetTime() < g_vdUntil) note = g_vdNotice;
+    Text(c, note, 0, -93, 19, 1, 0xFFF0B0FFu);
+    VDButton(c, "Iniciar", guests+1, -124, -150, 223, lobby.members.size() >= 2);
+    VDButton(c, "Cerrar sala", guests+2, 124, -150, 223);
+}
+#endif
+
 void DrawLan(const Canvas& c) {
+#ifdef _WIN32
+    Window(c, 360, 558);
+    Title(c, g_vdMode ? "VD Online" : "LAN", 0, 126, 38);
+    Text(c, g_vdMode ? "Partida privada por Internet" : "Partida en red local", 0, 72, 23);
+    VDButton(c, g_vdMode ? "Pegar invitación" : "Unirse", 0, -125, 16, 236);
+    VDButton(c, "Crear sala", 1, 125, 16, 236);
+    VDButton(c, g_vdMode ? "Volver a LAN" : "VD Online", 2, 0, -51, 288);
+    const char* hint = g_ui.cursor == 2 ? "Cambia entre Internet y red local." :
+        g_ui.cursor == 1 ? "Elige tu archivo y el número de jugadores." :
+        g_vdMode ? "Copia antes el código que te enviaron." : "Busca una sala cercana.";
+    Text(c, hint, 0, -112, 20, 1, 0xFFF0B0FFu);
+    Text(c, "Atrás", 205, 134, 20);
+    AddHit(205, 134, 102, 48, -1, true);
+#else
     Window(c, 322);
     Title(c, "LAN", 0, 112, 40);
     Text(c, "Join a room on another device,", 0, 40);
     Text(c, "or create one here.", 0, 5);
     Text(c, "Tailscale works, but is unstable.", 0, -38, 22, 1, 0xFFF0B0FFu);
     ButtonPair(c, "Join", "Create Room", 322, g_ui.cursor);
-    Text(c, "(1) Back", 240, 130, 22, 2);  // back to Couch; tappable
+    Text(c, "(1) Back", 240, 130, 22, 2);
     AddHit(195, 130, 140, 44, -1, true);
+#endif
 }
 
 // A hint over one of the game's own screens, in the empty right half of its title bar.
@@ -3128,6 +3238,9 @@ void DrawCountHint(const Canvas& c) {
 }
 
 void DrawRooms(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
+#ifdef _WIN32
+    if (VDOnline::Active()) { VDGuest(c, false); return; }
+#endif
     const float height = 390;
     Window(c, height, 560);
     Title(c, "Rooms", 0, height / 2 - 40, 40);
@@ -3186,6 +3299,17 @@ void DrawRooms(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
 }
 
 void DrawRoom(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
+#ifdef _WIN32
+    if (VDOnline::Active()) {
+        if (lobby.phase == Phase::Starting || lobby.phase == Phase::Restarting) {
+            Window(c, 230, 520);
+            Title(c, "VD Online", 0, 49, 36);
+            Text(c, lobby.phase == Phase::Starting ? "Sincronizando la partida..." : "Iniciando la partida...", 0, -30, 24);
+        } else if (lobby.phase == Phase::Hosting) VDHost(c, lobby);
+        else VDGuest(c, lobby.phase == Phase::InRoom);
+        return;
+    }
+#endif
     const float height = 400;
     Window(c, height, 560);
     const bool host = lobby.localSlot == 0;
@@ -3331,16 +3455,37 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
     }
     switch (g_ui.screen) {
     case Screen::Lan:
+#ifdef _WIN32
+        g_ui.cursor = VDMenu::MoveEntry(g_ui.cursor, int(right)-int(left), int(down)-int(up));
+        if (confirm && !back && g_ui.cursor == 2) {
+            g_vdMode = !g_vdMode;
+            g_ui.cursor = 0;
+            break;
+        }
+#else
         if (left || right) g_ui.cursor ^= 1;
+#endif
         if (back) {
             // Back to Couch, with the cursor still on the toggle.
             Show(Screen::None);
             g_ui.toggleFocus = true;
             g_ui.topItem = 0;
+            break;
         }
         if (confirm) {
             if (g_ui.cursor == 0) {
+#ifdef _WIN32
+                if (g_vdMode) {
+                    const auto code = VDPaste();
+                    if (code.empty() || !VDOnline::Open(code)) {
+                        ShowMessage("Copia una invitación VD válida.", Screen::Lan);
+                        break;
+                    }
+                    g_vdUntil = 0;
+                }
+#endif
                 NetplayLobby::Browse();
+                if (VDOnline::Active()) NetplayLobby::ConnectDirect("127.0.0.1:52131");
                 Show(Screen::Rooms);
             } else {
                 // The game's own file select picks the save the room plays, then its "Select
@@ -3357,6 +3502,13 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
             if (players < 2) {
                 g_ui.countHintFrames = 150;
             } else {
+#ifdef _WIN32
+                if (g_vdMode && !VDOnline::Open()) {
+                    ShowMessage("No se pudo abrir VD Online.", Screen::Lan);
+                    break;
+                }
+                g_vdUntil = 0;
+#endif
                 NetplayLobby::Host(static_cast<uint8_t>(players), GameMenus::FileSelectCursor());
                 Show(Screen::Room);
             }
@@ -3380,6 +3532,15 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
         // room picked from the list shows.
         if (lobby.phase == Phase::Joining || lobby.phase == Phase::InRoom) {
             Show(Screen::Room);
+            break;
+        }
+        if (VDOnline::Active()) {
+#ifdef _WIN32
+            if (left || right) g_ui.cursor ^= 1;
+            if (back || (confirm && g_ui.cursor == 1)) {
+                NetplayLobby::Stop(); VDOnline::Close(); Show(Screen::Lan);
+            } else if (confirm) VDCopy(0);
+#endif
             break;
         }
         const int count = static_cast<int>(lobby.rooms.size());
@@ -3410,12 +3571,36 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
         if (lobby.phase == Phase::Starting || lobby.phase == Phase::Restarting) {
             break;
         }
+#ifdef _WIN32
+        if (VDOnline::Active()) {
+            if (lobby.phase == Phase::Hosting) {
+                const int count = std::clamp(int(lobby.maxPlayers)-1, 1, 3);
+                g_ui.cursor = VDMenu::MoveHost(g_ui.cursor, count, int(right)-int(left), int(down)-int(up));
+                if (back || (confirm && g_ui.cursor == count+2)) {
+                    NetplayLobby::Stop(); VDOnline::Close(); Show(Screen::None);
+                    g_ui.injectButtons = kOne;
+                    g_ui.injectReads = 4;
+                } else if (confirm) {
+                    if (g_ui.cursor < count) VDCopy(g_ui.cursor+1);
+                    else if (g_ui.cursor == count) { if (VDOnline::Ready()) VDAccept(); }
+                    else if (lobby.members.size() >= 2) NetplayLobby::Start();
+                }
+            } else {
+                if (left || right) g_ui.cursor ^= 1;
+                if (back || (confirm && g_ui.cursor == 1)) {
+                    NetplayLobby::Stop(); VDOnline::Close(); Show(Screen::Lan);
+                } else if (confirm) VDCopy(0);
+            }
+            break;
+        }
+#endif
         if (lobby.localSlot == 0 && lobby.phase == Phase::Hosting) {
             if (left || right) g_ui.cursor ^= 1;
             if (back || (confirm && g_ui.cursor == 1)) {
                 // Cancel: close the room and take the game back from "Select Players" to the file
                 // select, in Couch.
                 NetplayLobby::Stop();
+                VDOnline::Close();
                 Show(Screen::None);
                 g_ui.injectButtons = kOne;
                 g_ui.injectReads = 4;
@@ -3424,6 +3609,7 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
             }
         } else if (back || confirm) {
             NetplayLobby::Stop();
+            if (VDOnline::Active()) { VDOnline::Close(); Show(Screen::Lan); break; }
             NetplayLobby::Browse();
             Show(Screen::Rooms);
         }
@@ -3431,6 +3617,7 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
     case Screen::Message:
         if (confirm || back) {
             NetplayLobby::Stop();
+            VDOnline::Close();
             Show(g_ui.afterMessage);
         }
         break;
@@ -3449,6 +3636,7 @@ void PressToggle() {
         Show(Screen::Lan);  // Couch -> LAN: Join or Create Room
     } else {
         NetplayLobby::Stop();
+        VDOnline::Close();
         Show(Screen::None);  // LAN (picking the room's save) -> Couch
         g_ui.heldFromMenu = g_ui.prevHold;
     }
@@ -3874,6 +4062,34 @@ static void CloseAddressEntry() {
 }
 
 bool HandleSdlEvent(const SDL_Event& event) {
+#ifdef _WIN32
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+        const auto key = event.key.scancode;
+        if (g_ui.screen == Screen::Lan && key == SDL_SCANCODE_F6) {
+            g_vdMode = !g_vdMode;
+            g_ui.cursor = 0;
+            return true;
+        }
+        if ((g_ui.screen == Screen::Room || g_ui.screen == Screen::Rooms) && VDOnline::Active()) {
+            const auto lobby = NetplayLobby::Get();
+            if (lobby.phase == Phase::Hosting) {
+                if (key >= SDL_SCANCODE_F6 && key <= SDL_SCANCODE_F8) {
+                    const int place = 1 + key - SDL_SCANCODE_F6;
+                    if (place < lobby.maxPlayers) VDCopy(place);
+                    else VDNotice("Esa plaza no esta disponible.");
+                    return true;
+                }
+                if (key == SDL_SCANCODE_F9) {
+                    VDAccept();
+                    return true;
+                }
+            } else if (key == SDL_SCANCODE_F9) {
+                VDCopy(0);
+                return true;
+            }
+        }
+    }
+#endif
     if (!g_entry.open) {
         return false;
     }

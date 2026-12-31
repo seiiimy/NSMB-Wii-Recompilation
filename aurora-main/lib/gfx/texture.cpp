@@ -2,6 +2,7 @@
 
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../webgpu/vd_surface.hpp"
 #include "aurora/aurora.h"
 #include "texture.hpp"
 #include "texture_convert.hpp"
@@ -17,6 +18,7 @@
 #include <tracy/Tracy.hpp>
 #include <webgpu/webgpu_cpp.h>
 
+namespace aurora::webgpu {void track_vd_target(const std::shared_ptr<gfx::TextureRef>&);}
 namespace aurora::gfx {
 using webgpu::g_device;
 using webgpu::g_queue;
@@ -237,8 +239,10 @@ TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, 
   };
   auto attachmentTextureView = texture.CreateView(&textureViewDescriptor);
   wgpu::TextureView sampleTextureView = attachmentTextureView;
-  return std::make_shared<TextureRef>(std::move(texture), std::move(sampleTextureView),
+  auto result=std::make_shared<TextureRef>(std::move(texture), std::move(sampleTextureView),
                                       std::move(attachmentTextureView), size, wgpuFormat, 1, gxFormat);
+  webgpu::track_vd_target(result);
+  return result;
 }
 
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept {
@@ -253,6 +257,7 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
   const wgpu::TextureDescriptor textureDescriptor{
       .label = label,
       .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
+               (webgpu::surfaceDiagnostics() ? wgpu::TextureUsage::CopyDst : wgpu::TextureUsage::None) |
                wgpu::TextureUsage::RenderAttachment,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
@@ -271,8 +276,10 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
   };
   auto attachmentTextureView = texture.CreateView(&textureViewDescriptor);
   wgpu::TextureView sampleTextureView = attachmentTextureView;
-  return std::make_shared<TextureRef>(std::move(texture), std::move(sampleTextureView),
+  auto result=std::make_shared<TextureRef>(std::move(texture), std::move(sampleTextureView),
                                       std::move(attachmentTextureView), size, wgpuFormat, 1, gxFormat);
+  webgpu::track_vd_target(result);
+  return result;
 }
 
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {

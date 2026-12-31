@@ -1,3 +1,4 @@
+#include "netplay/vd_switch.h"
 #include "fiber_manager.h"
 #include "memory.h"
 #include "abi_bridge.h"
@@ -341,15 +342,11 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     }
     
     void* fiberHandle = nullptr;
-    uint32_t previousThread = 0;
-    CpuContext callerContext{};
-    const bool haveCallerContext = (cpu != nullptr);
+    VDReplay::SwitchReturn pending(cpu);
     CpuContext targetContext{};
     bool haveTargetContext = false;
 
-    if (cpu) {
-        callerContext = *cpu;
-    }
+
     
     {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -370,7 +367,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         }
         
         // Remember what thread we're switching from
-        previousThread = s_currentGuestThread;
+        pending.previous = s_currentGuestThread;
         
         // Save current thread's CPU context if switching from a guest thread
         if (s_currentGuestThread != 0 && cpu) {
@@ -429,26 +426,15 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
             currentContext = 0;
         }
 
-        const bool resumedPreviousThread =
-            previousThread != 0 &&
-            runningContext == previousThread &&
-            currentContext == previousThread;
-
-        if (resumedPreviousThread) {
-            auto it = s_fibers.find(previousThread);
+        if (pending.resumed(runningContext,currentContext)) {
+            auto it = s_fibers.find(pending.previous);
             if (it != s_fibers.end()) {
-                if (cpu) {
-                    *cpu = it->second.cpuContext;
-                    MkwApplyHostNiMode(cpu->fpscr);
-                }
+                pending.apply(cpu,&it->second.cpuContext);
                 it->second.state = ThreadState::RUNNING;
             }
-            s_currentGuestThread = previousThread;
+            s_currentGuestThread = pending.previous;
         } else {
-            if (cpu && haveCallerContext) {
-                *cpu = callerContext;
-                MkwApplyHostNiMode(cpu->fpscr);
-            }
+            pending.apply(cpu,nullptr);
             s_currentGuestThread = 0;
         }
     }
@@ -702,3 +688,48 @@ void GuestFiberManager::FiberProc(void* param)
 }
 
 } // namespace Fiber
+
+#include "netplay/vd_boundary.h"
+#include <memory>
+
+void Fiber::GuestFiberManager::CaptureParked(VDReplay::WiiBoundary& state) {
+#if defined(_WIN32)
+    std::lock_guard guard(s_mutex);
+    if (!s_initialized || !s_fibersPendingDelete.empty()) {state.reject();return;}
+    struct SavedThread {
+        uint32_t id,entry,arg;
+        ThreadState status;
+        bool terminated,scheduler;
+        CpuContext registers;
+    };
+    auto saved=std::make_shared<std::vector<SavedThread>>();
+    saved->reserve(s_fibers.size());
+    for(const auto& [id,f]:s_fibers) {
+        saved->push_back({id,f.entryPoint,f.entryArg,f.state,f.terminated,f.isSchedulerFiber,f.cpuContext});
+    }
+    const auto active=s_currentGuestThread;
+    state.add([saved,active] {
+        std::lock_guard guard(s_mutex);
+        if (!s_initialized || !s_fibersPendingDelete.empty() || s_currentGuestThread!=active ||
+            saved->size()!=s_fibers.size()) return false;
+        for(const auto& snap:*saved) {
+            auto it=s_fibers.find(snap.id);
+            if(it==s_fibers.end()) return false;
+            const auto& now=it->second;
+            if(now.entryPoint!=snap.entry || now.entryArg!=snap.arg || now.terminated!=snap.terminated ||
+               now.isSchedulerFiber!=snap.scheduler) return false;
+        }
+        return true;
+    },[saved]() noexcept {
+        std::lock_guard guard(s_mutex);
+        for(const auto& snap:*saved) {
+            auto& f=s_fibers.find(snap.id)->second;
+            f.cpuContext=snap.registers;
+            f.state=snap.status;
+        }
+    });
+    state.rememberAtomic(g_viRetracePendingCount);
+#else
+    state.reject();
+#endif
+}

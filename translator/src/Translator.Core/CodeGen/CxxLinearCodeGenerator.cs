@@ -26,6 +26,42 @@ public sealed partial class CxxLinearCodeGenerator
     internal static string FunctionDefinitionSignature(string name) =>
         $"extern \"C\" void {name}({CpuContextDefinitionParameter})";
 
+    // Number actual emitted calls, not IR positions removed by optimizations.
+    private sealed class VdSites(string[] locals)
+    {
+        private int _count;
+        public void Emit(StringBuilder sb, string pad, uint target)
+        {
+            var id = ++_count;
+            var args = locals.Length == 0 ? "" : ", " + string.Join(", ", locals);
+            sb.AppendLine($"vd_resume_{id}: ;");
+            sb.AppendLine($"{pad}if (vd_frame.call({id}u, 0x{target:X8}u, ctx{args}))");
+            sb.AppendLine($"{pad}    InvokeDirectCpu<0x{target:X8}u>(ctx);");
+            sb.AppendLine($"{pad}vd_frame.returned();");
+        }
+        public void EmitIndirect(StringBuilder sb, string pad, string target, bool tail = false)
+        {
+            var id = ++_count;
+            var args = locals.Length == 0 ? "" : ", " + string.Join(", ", locals);
+            sb.AppendLine($"vd_resume_{id}: ;");
+            sb.AppendLine($"{pad}vd_frame.indirect({id}u, ctx, [&]() -> uint32_t {{return {target};}},");
+            var dispatcher = tail ? "InvokeIndirectJump" : "InvokeIndirectCpu";
+            sb.AppendLine($"{pad}    [&](uint32_t vd_target) {{{dispatcher}(vd_target, ctx);}}{args});");
+        }
+        public string Prologue(uint entry)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"    VDTranslated::Frame vd_frame(0x{entry:X8}u);");
+            sb.AppendLine("    switch (vd_frame.site()) {");
+            sb.AppendLine("    case 0: break;");
+            for (var i = 1; i <= _count; ++i)
+                sb.AppendLine($"    case {i}u: goto vd_resume_{i};");
+            sb.AppendLine("    default: VDTranslated::require(false);");
+            sb.AppendLine("    }");
+            return sb.ToString();
+        }
+    }
+
     private readonly IGuestFunctionAbiProvider _guestAbiProvider;
 
     /// <summary>
@@ -100,7 +136,8 @@ public sealed partial class CxxLinearCodeGenerator
         bool gqrConstantsRequireRuntimeGuard = false,
         bool enableLeafAbiSpillElision = false,
         IReadOnlySet<uint>? modOverridableCallTargets = null,
-        bool enableGpuFifoBurstCoalescing = true)
+        bool enableGpuFifoBurstCoalescing = true,
+        bool emitVdContinuations = false)
     {
         modOverridableCallTargets ??= new HashSet<uint>();
         nonReturningCallTargets ??= new HashSet<uint>();
@@ -112,6 +149,13 @@ public sealed partial class CxxLinearCodeGenerator
         stateFreeEntryVariants ??= Array.Empty<GuestStateFreeCallVariant>();
         // Register-class selection is not a proof that guest ABI stack traffic
         // can be removed. Keep that semantic transform independently gated.
+        if (emitVdContinuations)
+        {
+            if (emitStateFreeLeafVariant || stateFreeCallSymbols.Count != 0 || stateFreeCallSiteVariants.Count != 0)
+                throw new NotSupportedException("Continuation emission requires the CpuContext ABI.");
+            enableLeafAbiSpillElision = false;
+            enableGpuFifoBurstCoalescing = false;
+        }
         var elideLeafAbiSpills = enableLeafAbiSpillElision;
         // GPR spill elision is not enabled in the C++ backend. Public indirect
         // entry can flow into resident/state-free bodies, so locally owning a
@@ -133,7 +177,8 @@ public sealed partial class CxxLinearCodeGenerator
         // Call-free proven kernels amortize very small ranges. Ordinary functions
         // use the epoch-safe scalar form and a higher threshold to avoid adding
         // pointer locals for incidental field pairs.
-        func = GuestMemoryRangeLowering.Lower(
+        if (!emitVdContinuations)
+            func = GuestMemoryRangeLowering.Lower(
             func, minimumAccesses: hasProvenKernelEntry ? 2 : 8, ignoreDisabledPcTraces: true,
             scalarOnly: !hasProvenKernelEntry);
         var architecturalFunc = func;
@@ -165,7 +210,7 @@ public sealed partial class CxxLinearCodeGenerator
         // Register residency supersedes the leaf register cache (localizes state via the
         // expression layer instead of rewriting text, and covers non-leaf bodies too);
         // residency owns every primary body, so the text-rewriting cache survives only for the state-free clone below.
-        var residencyOwnsPrimaryBody = !emitStateFreeLeafVariant;
+        var residencyOwnsPrimaryBody = !emitStateFreeLeafVariant && !emitVdContinuations;
         var cachedRegisters = emitStateFreeLeafVariant
             ? CollectLeafRegisterCacheRegisters(func, _guestAbiProvider, guestAbiContracts)
             : LeafRegisterCache.Empty;
@@ -182,6 +227,7 @@ public sealed partial class CxxLinearCodeGenerator
         sb.AppendLine("#include \"recomp_mod_loader.h\"");
         sb.AppendLine();
 
+        if (emitVdContinuations) sb.AppendLine("#include \"netplay/vd_translated.h\"");
         var forwardDecls = CollectCallTargets(func)
             .Select(FormatSymbol)
             .Where(t => t.StartsWith("func_", StringComparison.OrdinalIgnoreCase) && !string.Equals(t, cxxName, StringComparison.Ordinal) && !TryParseAddress(t, out _))
@@ -222,6 +268,8 @@ public sealed partial class CxxLinearCodeGenerator
             .OrderBy(static resolve => resolve.Destination, StringComparer.Ordinal)
             .ToArray();
         var gqrEntryGuards = CollectGqrEntryGuards(func);
+        if (emitVdContinuations && (guestRangeResolves.Length != 0 || gqrEntryGuards.Count != 0))
+            throw new NotSupportedException("Continuation requires scalar locals and no GQR entry guards.");
 
         var labelNames = func.Blocks.ToDictionary(b => b.Label, b => SanitizeLabel(b.Label), StringComparer.OrdinalIgnoreCase);
         var instructionContinuationLabels = new Dictionary<uint, string>();
@@ -256,7 +304,7 @@ public sealed partial class CxxLinearCodeGenerator
         // ones. Hoisting changes those spellings, so leave it off for the bodies
         // that clone is made from.
         var hoistedGqrIndices = CollectHoistableGqrIndices(
-            func, stackFacts, !emitStateFreeLeafVariant);
+            func, stackFacts, !emitStateFreeLeafVariant && !emitVdContinuations);
         var linkedAddressRemap = moduleLinkBase.HasValue && moduleGuestBase.HasValue && moduleLinkedCodeSize != 0
             ? new LinkedAddressRemap(moduleLinkBase.Value, moduleGuestBase.Value, moduleLinkedCodeSize)
             : null;
@@ -325,6 +373,8 @@ public sealed partial class CxxLinearCodeGenerator
                 }
                 EmitHoistedGqrPrologue(body, hoistedGqrIndices);
 
+                var vdSites = emitVdContinuations ? new VdSites(orderedLocals) : null;
+                var vdStart = body.Length;
                 body.AppendLine($"    goto {labelNames[func.EntryLabel]};");
                 body.AppendLine();
 
@@ -391,7 +441,7 @@ public sealed partial class CxxLinearCodeGenerator
                         _activeGpuFifoBurstSlot = gpuFifoBurstPlan.Slot(block.Label, i);
                         try
                         {
-                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch);
+                            EmitInstruction(block.Label, directCallOrdinal, block.Instructions[i], body, bufferBaseLength, 1, cfg, labelNames, types, signature, localPaired, _guestAbiProvider, knownConstants, localConstants, linkedAddressRemap, nonReturningCallTargets, lrContinuationCallTargets, stackFacts, inlineGuestThunkStackBase, localFallthroughLr, guestAbiContracts, stateFreeAbiContracts, stateFreeCallSymbols, stateFreeCallSiteVariants, modOverridableCallTargets, shareLrContinuationDispatch, vdSites);
                         }
                         finally
                         {
@@ -464,7 +514,8 @@ public sealed partial class CxxLinearCodeGenerator
                             // dispatcher: publish the locals and never write
                             // them back afterwards.
                             AppendFlush(body, "        ");
-                            body.AppendLine($"        InvokeIndirectJump({selectorExpr}, ctx);");
+                            if (vdSites is not null) vdSites.EmitIndirect(body, "        ", selectorExpr, true);
+                            else body.AppendLine($"        InvokeIndirectJump({selectorExpr}, ctx);");
                             body.AppendLine("        return;");
                             body.AppendLine("    }");
                             break;
@@ -503,7 +554,8 @@ public sealed partial class CxxLinearCodeGenerator
                     body.AppendLine("[[maybe_unused]] lr_continuation_dispatch:");
                     EmitLocalLrContinuationDispatch(body, "    ", labelNames);
                     body.AppendLine("    if (TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr) != nullptr) {");
-                    body.AppendLine("        InvokeIndirectCpu(ctx->lr, ctx);");
+                    if (vdSites is not null) vdSites.EmitIndirect(body, "        ", "ctx->lr");
+                    else body.AppendLine("        InvokeIndirectCpu(ctx->lr, ctx);");
                     body.AppendLine("    }");
                     body.AppendLine("    return;");
                 }
@@ -511,6 +563,8 @@ public sealed partial class CxxLinearCodeGenerator
                 // The residency discovery pass only exists for its side effects
                 // on the recorder; materializing its text costs a full copy of
                 // the largest string this translator builds.
+                if (vdSites is not null && !discardResult)
+                    body.Insert(vdStart, vdSites.Prologue(entryPoint));
                 return discardResult ? string.Empty : body.ToString();
             }
             finally

@@ -1,3 +1,7 @@
+#include "netplay/vd_audio.h"
+#include "ax_replay.h"
+#include <optional>
+#include "netplay/vd_effects.h"
 #include "ax_dsp.h"
 
 #include "ax_internal.h"
@@ -64,8 +68,11 @@ std::filesystem::path FindDspCoefficientRom() {
     throw std::runtime_error("Missing bundled Wii DSP coefficient ROM (dsp_coef.bin)");
 }
 
-class AXWii {
+class AXWii : private AxReplayState {
 public:
+    void Capture(VDReplay::WiiBoundary& b){
+        captureMixer(b,*this,{m_mutex,m_mixMutex,m_mixBusy,m_mixPending,m_mixStop,m_mixWorkerEnabled});
+    }
     AXWii() {
         m_lastMainVolume = 0x8000;
         m_lastAuxVolumes.fill(0x8000);
@@ -202,11 +209,6 @@ private:
         uint32_t auxInputCount = 0;
         // Three blocks per MIX_AUX* (x3) plus four per UPL_AUX* (x2) = 17.
         std::array<uint32_t, 24> auxInputAddrs{};
-    };
-
-    struct AuxBlock {
-        uint32_t addr = 0;
-        std::array<int32_t, kAxSamplesPerFrame> data{};
     };
 
     enum Cmd : uint16_t {
@@ -363,7 +365,10 @@ private:
             m_voiceTagsValid = false;
         }
 
-        const bool deferred = m_mixWorkerEnabled && EnsureMixWorker();
+        // A tentative mix writes only the snapshotted guest buses and RAM.
+        // Keep it on the owner thread, inside the same audio transaction.
+        const bool tentative=VDTranslated::AudioFrame::deferred();
+        const bool deferred = !tentative && m_mixWorkerEnabled && EnsureMixWorker();
         m_deferredAux = deferred;
         m_auxInCount = 0;
         if (deferred) {
@@ -379,13 +384,19 @@ private:
         if (deferred) {
             {
                 std::lock_guard<std::mutex> lock(m_mixMutex);
+                m_vdMix.emplace();
                 m_mixPending = true;
             }
             m_mixWake.notify_one();
             return;
         }
 
-        ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
+        if(tentative){
+            ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
+        }else{
+            VDReplay::ExternalEffect vdMix;
+            ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
+        }
     }
 
     bool CanReadWords(uint32_t idx, uint32_t count) const {
@@ -1587,6 +1598,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(m_mixMutex);
                 m_mixBusy = false;
+                m_vdMix.reset();
             }
             m_mixIdle.notify_all();
         }
@@ -1601,76 +1613,22 @@ private:
     }
 
     mutable std::mutex m_mutex;
-    MailState m_mailState = MailState::WaitingForCmdListSize;
-    bool m_toDspBusy = false;
-    uint32_t m_cmdListSize = 0;
-    std::array<uint16_t, 512> m_cmdList{};
-    std::deque<uint32_t> m_cpuMails;
-    uint32_t m_lastCpuMail = 0;
-    uint32_t m_compressorPos = 0;
-    uint32_t m_deferredResumeCallbacks = 0;
-    uint32_t m_ucodeCrc = 0;
-    PBLayout m_pbLayout = PBLayout::Unknown;
-    AXCommandLayout m_commandLayout = AXCommandLayout::Auto;
-    bool m_triedLoadCoeffs = false;
-    bool m_hasCoeffs = false;
-    std::array<int16_t, 0x800> m_coeffs{};
-    // Indexed by AxBus. The wiimote buses live in their own array because they
-    // are 18 samples per frame rather than 96.
-    std::array<std::array<int, kAxSamplesPerFrame>, kAxRegularBusCount> m_bus{};
-    std::array<std::array<int, kAxWiimoteSamplesPerFrame>, kAxWiimoteBusCount> m_wmBus{};
-    std::array<float, kAxWiimoteBusCount / 2> m_hostRemoteLast{};  // MixHostRemotes
-    uint16_t m_lastMainVolume = 0x8000;
-    std::array<uint16_t, 3> m_lastAuxVolumes{};
-
-    // The Music / Sound Effects split of the speaker output (RecordSpeakerFrame).
-    struct SpeakerFrame {
-        uint32_t addr = 0;
-        bool valid = false;
-        std::array<uint8_t, kAxSamplesPerFrame * 4> guest{};
-        std::array<uint8_t, kAxSamplesPerFrame * 4> speaker{};
-    };
-    bool m_splitMix = false;
-    float m_musicVolume = 1.0f;
-    float m_effectsVolume = 1.0f;
-    float m_menuVolume = 1.0f;
-    std::array<int, kAxSamplesPerFrame> m_musicL{};
-    std::array<int, kAxSamplesPerFrame> m_musicR{};
-    std::array<int, kAxSamplesPerFrame> m_menuL{};
-    std::array<int, kAxSamplesPerFrame> m_menuR{};
-    // Set on the guest thread with the mix idle (DispatchCommandList), read by the mix.
-    float m_frameMusicVolume = 1.0f, m_frameEffectsVolume = 1.0f, m_frameMenuVolume = 1.0f;
-    AxVoiceTags::Tags m_voiceTags{};
-    bool m_voiceTagsValid = false;
-    uint8_t m_voiceKind = AxVoiceTags::kUnknown;  // the voice ProcessPBList is mixing
-    // About 200 ms of AX frames: the AI can play a block well after it was mixed when a frame hitches.
-    std::array<SpeakerFrame, 64> m_speakerFrames{};
-    size_t m_nextSpeakerFrame = 0;
-    std::array<uint8_t, kAxSamplesPerFrame * 4 * 8> m_speakerBlock{};
-
     // Mix worker handshake.
     std::thread m_mixThread;
     mutable std::mutex m_mixMutex;
     std::condition_variable m_mixWake;  // guest -> worker
     std::condition_variable m_mixIdle;  // worker -> guest
     bool m_mixStop = false;
+    std::optional<VDReplay::ExternalEffect> m_vdMix;
     bool m_mixPending = false;
     bool m_mixBusy = false;
     bool m_mixWorkerEnabled = false;
-    AXCommandLayout m_mixLayout = AXCommandLayout::New;
-    uint32_t m_mixCmdListSize = 0;
     std::atomic<bool> m_loggedMixWorkerFailure{false};
     std::atomic<bool> m_loggedAuxShadowOverflow{false};
     std::atomic<bool> m_loggedUnknownCommand{false};
     std::atomic<bool> m_loggedCmdListTruncated{false};
 
-    // Aux marshalling. m_deferredAux is written by the guest thread before the
-    // worker is signalled and read by whichever thread runs the mix.
-    bool m_deferredAux = false;
-    uint32_t m_auxOutCount = 0;
-    uint32_t m_auxInCount = 0;
-    std::array<AuxBlock, 24> m_auxOut{};
-    std::array<AuxBlock, 24> m_auxIn{};
+
 };
 
 AXWii& Instance() {
@@ -1791,6 +1749,8 @@ void InitAram() {
 const uint8_t* SpeakerBlock(uint32_t addr, uint32_t bytes) {
     return Instance().SpeakerBlock(addr, bytes);
 }
+
+void CaptureAx(VDReplay::WiiBoundary& b){Instance().Capture(b);}
 
 void JoinMixWorker() {
     Instance().JoinMix();

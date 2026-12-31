@@ -138,3 +138,13 @@ uint64_t TicksAtOrAfter(Clock::time_point point) noexcept {
 }
 
 } // namespace DetClock
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureClock(WiiBoundary& b) {
+    if(!DetClock::Enabled()){b.reject();return;}
+    b.add([] {return DetClock::Enabled();},[ticks=DetClock::Now()]() noexcept {
+        DetClock::g_now.store(ticks,std::memory_order_relaxed);
+        DetClock::ResetPacing();
+    });
+}

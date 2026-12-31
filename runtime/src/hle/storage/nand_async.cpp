@@ -1,3 +1,6 @@
+#include "netplay/vd_boundary.h"
+#include "netplay/vd_io.h"
+#include "netplay/vd_effects.h"
 // NAND/ISFS HLE: asynchronous entry points, guest callback dispatch and the
 // crash-safe NANDSafeOpen/NANDSafeClose shadow-write machinery.
 //
@@ -275,6 +278,7 @@ static bool FlushFileToDisk(FILE* file) {
 static bool AtomicReplaceHostFile(const char* who, const std::filesystem::path& tempPath,
                                   const std::filesystem::path& targetPath) {
 #ifdef _WIN32
+    VDReplay::ExternalEffect vdSink277;
     if (MoveFileExW(tempPath.c_str(), targetPath.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
@@ -455,6 +459,7 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     // The scratch file starts as a byte-for-byte copy of the original and the guest is
     // positioned at offset 0, so partial writes keep the bytes they never touch.
     std::error_code ec;
+    VDReplay::ExternalEffect vdSink457;
     std::filesystem::copy_file(hostPath, tempPath,
                                std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
@@ -540,3 +545,30 @@ PPC_NATIVE_OVERRIDE(8019CF28, NANDSafeClose_HLE, int32_t, (uint32_t fileInfoPtr)
 // NSMBW: NANDSimpleSafeClose(info) - wrapper (r4=1) around the internal nandSafeClose; commits the
 // scratch copy opened by NANDSimpleSafeOpen above.
 PPC_NATIVE_OVERRIDE(801D9D10, NANDSafeClose_HLE, int32_t, (uint32_t fileInfoPtr), (fileInfoPtr));
+
+// Called at normal room exit on the guest thread. Do not wait if exit was
+// requested from inside a NAND operation or a pending completion.
+namespace VDSave {
+bool nandIdle(){
+    if(g_nandCallbackDrainDepth)return false;
+    std::unique_lock<std::mutex> files(g_fdMutex,std::try_to_lock);
+    if(!files.owns_lock())return false;
+    std::unique_lock<std::mutex> pending(g_pendingNandCallbackMutex,std::try_to_lock);
+    if(!pending.owns_lock() || !g_pendingNandCallbacks.empty())return false;
+    for(const auto& item:g_fileHandles){
+        const auto& h=item.second;
+        if(h.file && (h.mode!=1 || !h.safeCommitPath.empty()))return false;
+    }
+    return true;
+}
+}
+
+namespace VDReplay {
+void CaptureNandQueue(WiiBoundary& b){
+    captureCallbacks(b,g_pendingNandCallbackMutex,g_pendingNandCallbacks,[]{
+        if(g_nandCallbackDrainDepth)return false;
+        std::unique_lock<std::mutex> guard(g_fdMutex,std::try_to_lock);
+        return guard.owns_lock() && g_fileHandles.empty();
+    });
+}
+}

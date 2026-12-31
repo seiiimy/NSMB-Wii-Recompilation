@@ -1,3 +1,5 @@
+#include "netplay/vd_io.h"
+#include "gx_replay.h"
 #include "gx_internal.h"
 #include "gx_stream_common.h"
 #include "gx_cp_decode.h"
@@ -13,7 +15,7 @@
 #include <xxhash.h>
 
 namespace aurora::gx::fifo {
-bool in_display_list();
+namespace detail { extern bool sInDisplayList; extern uint32_t sBufferSize,sBufferCapacity; extern uint8_t* sBufferData; extern uint64_t sProducerEpoch; extern std::atomic<uint32_t> sSubmittedJobs; }
 bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,
                      uint32_t vertexBytes);
 }
@@ -1712,3 +1714,22 @@ extern "C" void nw4r__lyt__detail__DrawQuad_80084d20(CpuContext* ctx) {
 }
 
 REGISTER_NATIVE_FUNCTION(0x802B71E0, nw4r__lyt__detail__DrawQuad_80084d20);  // NSMBW: DrawQuad(..., Color*, u8 alpha)
+
+namespace aurora::webgpu {
+struct SceneBackup;
+std::shared_ptr<SceneBackup> capture_vd_scene();
+bool valid_vd_scene(const std::shared_ptr<SceneBackup>&);
+void restore_vd_scene(const std::shared_ptr<SceneBackup>&)noexcept;
+}
+namespace VDReplay {
+void CaptureGx(WiiBoundary& b){
+    using namespace aurora::gx::fifo::detail;
+    captureProducer(b,sBufferData,sBufferSize,sBufferCapacity,sInDisplayList,sProducerEpoch,sSubmittedJobs);
+    captureGxMirrors(b,[]() noexcept {InvalidateAppliedAuroraState();});
+    if(!b.valid()){b.reject();return;}
+    auto scene=aurora::webgpu::capture_vd_scene();
+    if(!scene){b.reject();return;}
+    b.add([scene]{return aurora::webgpu::valid_vd_scene(scene);},
+          [scene]() noexcept {aurora::webgpu::restore_vd_scene(scene);});
+}
+}

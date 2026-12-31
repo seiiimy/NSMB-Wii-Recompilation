@@ -1,3 +1,4 @@
+#include "netplay/vd_tasks.h"
 // SelectThread scheduler, OSWakeupThread and the OSMutex primitives.
 
 #include <algorithm>
@@ -174,6 +175,11 @@ extern "C" void func_801ACDB0(CpuContext* ctx);
 // ============================================================================
 
 extern "C" void SelectThread_801a9c08(CpuContext* ctx)
+{
+    VDTranslated::selectWithReturn(ctx,{VDTranslated::OsReturn::Select});
+}
+
+void VDTranslated::selectWithReturn(CpuContext* ctx,VDTranslated::OsReturn tail)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t forceSwitch = cpu->gpr[3];
@@ -414,6 +420,10 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
     // Set as current context
     OS__SetCurrentContext_801a1e70(nextThread);
 
+    if(VDTranslated::Tasks::managed()){
+        VDTranslated::Tasks::handoff(runningContext,nextThread,*cpu,tail);
+        return;
+    }
     // Use fiber-based context switch if available
     if (Fiber::GuestFiberManager::IsInitialized()) {
         uint32_t currentGuestThread = Fiber::GuestFiberManager::GetCurrentGuestThread();
@@ -523,7 +533,7 @@ static void WakeupThreadQueue(CpuContext* ctx, bool allowImmediateReschedule)
 
     if (allowImmediateReschedule && resched && !VI_HLE_IsAdvancingRetrace()) {
         cpu->gpr[3] = 0;
-        SelectThread_801a9c08(cpu);
+        VDTranslated::selectWithReturn(cpu,{VDTranslated::OsReturn::Wake,irqState});
     }
 
     OS__RestoreInterrupts_801a65d4(irqState);

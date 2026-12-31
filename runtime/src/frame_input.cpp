@@ -66,3 +66,10 @@ void SetSource(Source source) {
 }
 
 } // namespace FrameInput
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureFrameInput(WiiBoundary& b) {
+    b.add([source=FrameInput::g_source]{return source==FrameInput::g_source;},
+          [pads=FrameInput::g_frame]() noexcept {FrameInput::g_frame=pads;});
+}

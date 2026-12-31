@@ -1,3 +1,4 @@
+#include "netplay/vd_os_return.h"
 // OSSleepTicks / OSSleepThread parking plus the host-side sleep-timer table.
 
 #include <algorithm>
@@ -32,6 +33,9 @@ std::chrono::steady_clock::time_point SleepClockNow()
 namespace OsHleInternal {
 std::mutex gSleepTimerMutex;
 std::vector<SleepTimerEntry> gSleepTimers;
+static std::atomic<std::chrono::steady_clock::rep> strandScanDueAt{0};
+static std::mutex strandMutex;
+static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> strandFirstSeen;
 
 void CancelSleepTimer(uint32_t threadPtr)
 {
@@ -180,7 +184,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
     // race) by resuming it once that shape persists for 100ms, sampled every 50ms so no strand is
     // missed. The atomic CAS below lets exactly one caller run the scan when ProcessSleepTimers
     // executes on more than one host thread; the rest skip it.
-    static std::atomic<Clock::rep> strandScanDueAt{0};
+
     auto strandScanClaim = strandScanDueAt.load(std::memory_order_relaxed);
     const bool runStrandReconciler =
         now.time_since_epoch().count() >= strandScanClaim &&
@@ -190,8 +194,8 @@ bool ProcessSleepTimers(CpuContext* cpu)
                 (now + std::chrono::milliseconds(50)).time_since_epoch().count()),
             std::memory_order_relaxed);
     if (runStrandReconciler) {
-        static std::mutex strandMutex;
-        static std::unordered_map<uint32_t, Clock::time_point> strandFirstSeen;
+
+
 
         std::vector<uint32_t> outstanding;
         {
@@ -414,6 +418,10 @@ void ReportUnparkableSleep(uint32_t queuePtr, uint32_t thread)
 // Puts the current thread to sleep on a specified wait queue.
 extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
 {
+    VDTranslated::sleepWithReturn(ctx,{VDTranslated::OsReturn::Sleep});
+}
+void VDTranslated::sleepWithReturn(CpuContext* ctx,VDTranslated::OsReturn tail)
+{
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t queuePtr = cpu->gpr[3];
     
@@ -486,7 +494,10 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
 
         // Match the original SDK behavior: sleep yields via SelectThread(0).
         cpu->gpr[3] = 0;
-        SelectThread_801a9c08(cpu);
+        tail.interrupts=irqState;
+        tail.sleeper=currentThread;
+        tail.queue=queuePtr;
+        VDTranslated::selectWithReturn(cpu,tail);
 
         if (timeMain) {
             VI_HLE_NoteMainThreadWait(queuePtr, sleepLr,
@@ -523,3 +534,18 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
     OS__RestoreInterrupts_801a65d4(irqState);
 }
 PPC_NATIVE_OVERRIDE_VOID(801B5C90, OSSleepThread_HLE_801aa9b8, (CpuContext* ctx), (ctx));
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureSleep(WiiBoundary& b) {
+    using namespace OsHleInternal;
+    std::scoped_lock lock(gSleepTimerMutex,gOutstandingParkMutex,strandMutex);
+    b.add([] {return true;},[timers=gSleepTimers,parks=gOutstandingParks,seen=strandFirstSeen,
+                              scan=strandScanDueAt.load()]() mutable noexcept {
+        std::scoped_lock lock(gSleepTimerMutex,gOutstandingParkMutex,strandMutex);
+        gSleepTimers.swap(timers);
+        gOutstandingParks.swap(parks);
+        strandFirstSeen.swap(seen);
+        strandScanDueAt.store(scan);
+    });
+}

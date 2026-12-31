@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup>
+<OutputType>Exe</OutputType>
+<ImplicitUsings>enable</ImplicitUsings>
+<TargetFramework>net8.0</TargetFramework>
+<UseSharedCompilation>false</UseSharedCompilation>
+</PropertyGroup>
+<ItemGroup>
+<ProjectReference Include="$(Repo)/translator/src/Translator.Core/Translator.Core.csproj"/>
+</ItemGroup>
+</Project>

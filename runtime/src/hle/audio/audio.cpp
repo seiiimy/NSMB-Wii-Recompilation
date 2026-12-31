@@ -1,3 +1,5 @@
+#include "netplay/vd_audio.h"
+#include "netplay/vd_effects.h"
 #include "timebase_contract.h"
 #include "det_clock.h"
 #include "memory.h"
@@ -64,7 +66,7 @@ void ReportAudioProblem(const char* who, const char* what) {
 }
 
 bool EnsureAudioBackend(uint32_t sampleRate) {
-    return AudioBackend::Instance().Init(sampleRate, kAudioChannels);
+    return VDTranslated::AudioFrame::deferred() || AudioBackend::Instance().Init(sampleRate, kAudioChannels);
 }
 
 uint32_t EncodeAIDmaStartRegister(uint32_t startAddr) {
@@ -98,7 +100,8 @@ void MeterAudioBlock(const uint8_t* src, uint32_t bytes) {
     }
 }
 
-bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
+bool PushAudioBlock(uint32_t startAddr, uint32_t length,uint32_t rate) {
+    using VDTranslated::AudioFrame;
     if (startAddr == 0 || length == 0) {
         return false;
     }
@@ -114,6 +117,8 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
         if (const uint8_t* speaker = AxDspHle::SpeakerBlock(startAddr, bytes)) {
             src = speaker;  // the Music / Sound Effects volumes, applied outside guest memory
         }
+        if(AudioFrame::deferred())return AudioFrame::stage(AudioFrame::WiiBE,rate,src,bytes);
+        VDReplay::ExternalEffect vdSink;
         MeterAudioBlock(src, bytes);
         return AudioBackend::Instance().PushWiiAiSamplesBE16(src, bytes);
     }
@@ -136,6 +141,8 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
     for (uint32_t i = 0; i + 1 < sampleCount; i += 2) {
         std::swap(samples[i], samples[i + 1]);
     }
+    if(AudioFrame::deferred())return AudioFrame::stage(AudioFrame::StereoLE,rate,samples.data(),samples.size()*sizeof(int16_t));
+    VDReplay::ExternalEffect vdSink;
     return AudioBackend::Instance().PushSamplesLE16(samples.data(), samples.size());
 }
 
@@ -483,7 +490,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
             }
         } else {
             const auto pushStart = std::chrono::steady_clock::now();
-            const bool pushed = PushAudioBlock(startAddr, length);
+            const bool pushed = PushAudioBlock(startAddr, length,sampleRate);
             g_tickPushNanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - pushStart).count()), std::memory_order_relaxed);
             if (!pushed) {
@@ -635,7 +642,7 @@ void AudioTickDeterministic(CpuContext* ctx)
         }
 
         AxDspHle::JoinMixWorker();
-        if (EnsureAudioBackend(sampleRate) && !PushAudioBlock(startAddr, length)) {
+        if (EnsureAudioBackend(sampleRate) && !PushAudioBlock(startAddr, length,sampleRate)) {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
             if (!g_ai.loggedAccessFailure) {
                 g_ai.loggedAccessFailure = true;
@@ -722,4 +729,27 @@ void Audio_HLE_PollDeferred()
         throw;
     }
     OS_HLE_EndDeferredGuestCallbacks();
+}
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureDma(WiiBoundary& b) {
+    std::lock_guard guard(g_ai.mutex);
+    if(g_ai.tickActive){b.reject();return;}
+    b.add([] {
+        std::lock_guard guard(g_ai.mutex);
+        return !g_ai.tickActive;
+    },[start=g_ai.startAddr,reg=g_ai.registerStartAddr,length=g_ai.length,
+        callback=g_ai.callback,enabled=g_ai.enabled,rate=g_ai.sampleRate,left=g_ai.bytesLeft,
+        accumulator=g_ai.accumulatorSeconds,due=g_ai.detBlockDueTicks]() noexcept {
+        std::lock_guard guard(g_ai.mutex);
+        g_ai.startAddr=start; g_ai.registerStartAddr=reg; g_ai.length=length;
+        g_ai.callback=callback; g_ai.enabled=enabled; g_ai.sampleRate=rate;
+        g_ai.bytesLeft=left; g_ai.accumulatorSeconds=accumulator; g_ai.detBlockDueTicks=due;
+    });
+}
+
+bool VDTranslated::PublishAudio(const Outputs::Item& item){
+    VDReplay::ExternalEffect effect;
+    return AudioFrame::publish(item,AudioBackend::Instance());
 }

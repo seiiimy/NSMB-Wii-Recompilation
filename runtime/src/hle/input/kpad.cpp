@@ -434,3 +434,10 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
 PPC_NATIVE_OVERRIDE(8019812C, KPAD__GetUnifiedWpadStatus_HLE, int32_t,
          (uint32_t chan, uint32_t statusPtr, uint32_t count), (chan, statusPtr, count));
 #endif
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureKpad(WiiBoundary& b) {
+    b.remember(g_channels);
+    for(auto& count:g_passthroughAdded) b.remember(count);
+}

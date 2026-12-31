@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -28,7 +28,8 @@ public sealed partial class CxxLinearCodeGenerator
         IReadOnlyDictionary<uint, string> stateFreeCallSymbols,
         IReadOnlyDictionary<GuestStateFreeCallSiteKey, GuestStateFreeCallVariant> stateFreeCallSiteVariants,
         IReadOnlySet<uint> modOverridableCallTargets,
-        bool shareLrContinuationDispatch)
+        bool shareLrContinuationDispatch,
+        VdSites? vdSites = null)
     {
         if (ins is IrPhi)
         {
@@ -395,7 +396,8 @@ public sealed partial class CxxLinearCodeGenerator
                     else
                     {
                         RecordEmittedDirectCallTarget(addr);
-                        sb.AppendLine($"{pad}InvokeDirectCpu<0x{addr:X8}u>(ctx);");
+                        if (vdSites is not null) vdSites.Emit(sb, pad, addr);
+                        else sb.AppendLine($"{pad}InvokeDirectCpu<0x{addr:X8}u>(ctx);");
                     }
                     if (resumesThroughLinkRegister)
                     {
@@ -419,7 +421,8 @@ public sealed partial class CxxLinearCodeGenerator
                         {
                             EmitLocalLrContinuationDispatch(sb, fallbackPad, labelNames);
                             sb.AppendLine($"{fallbackPad}if (TranslatedFunctionRegistry::FindByAddressPtr(ctx->lr) != nullptr) {{");
-                            sb.AppendLine($"{fallbackPad}    InvokeIndirectCpu(ctx->lr, ctx);");
+                            if (vdSites is not null) vdSites.EmitIndirect(sb, fallbackPad + "    ", "ctx->lr");
+                            else sb.AppendLine($"{fallbackPad}    InvokeIndirectCpu(ctx->lr, ctx);");
                             sb.AppendLine($"{fallbackPad}}}");
                             sb.AppendLine($"{fallbackPad}return;");
                         }
@@ -508,7 +511,8 @@ public sealed partial class CxxLinearCodeGenerator
                 {
                     var indirectTarget = ToExpression(icall.Target, types);
                     AppendFlush(sb, pad);
-                    sb.AppendLine($"{pad}InvokeIndirectCpu({indirectTarget}, ctx);");
+                    if (vdSites is not null) vdSites.EmitIndirect(sb, pad, indirectTarget);
+                    else sb.AppendLine($"{pad}InvokeIndirectCpu({indirectTarget}, ctx);");
                     AppendReload(sb, pad);
                     // f1 is the conventional scalar floating-point return.
                     // Do not retag the other volatile FPRs: a callee that leaves
@@ -523,7 +527,8 @@ public sealed partial class CxxLinearCodeGenerator
                     // and this frame never observes registers again, so the
                     // locals must not be written back afterwards.
                     AppendFlush(sb, pad);
-                    sb.AppendLine($"{pad}InvokeIndirectJump({jumpTarget}, ctx);");
+                    if (vdSites is not null) vdSites.EmitIndirect(sb, pad, jumpTarget, true);
+                    else sb.AppendLine($"{pad}InvokeIndirectJump({jumpTarget}, ctx);");
                     sb.AppendLine($"{pad}return;");
                 }
                 break;

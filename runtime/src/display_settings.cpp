@@ -1,5 +1,8 @@
 #include "det_clock.h"
 #include "display_settings.h"
+#include "adaptive_720.h"
+#include "runtime_config.h"
+#include <chrono>
 
 #include "hle_stubs.h"
 #include "memory.h"
@@ -310,6 +313,29 @@ void OnFrameBoundary(uint32_t surfaceWidth, uint32_t surfaceHeight) {
         settings = g_current;
         renderer = g_rendererDirty;
         g_rendererDirty = false;
+    }
+    // Keep the configured 720p ceiling and the 16:9 gameplay canvas unchanged.
+    // OnFrameBoundary is the only writer. Never serialize transient scales to the user's config.
+    static const bool enabled=[] {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(RuntimeConfigFile::ApplicationDataDirectory() /
+                                                "adaptive720.txt",ec);
+    }();
+    static Adaptive720 adaptive;
+    const bool stalledForInput=TakeNetworkWait();
+    static std::chrono::steady_clock::time_point last{};
+    const bool active=enabled && settings.renderScale==1.5f && settings.aspect==kAspect16x9 &&
+                      !settings_overlay::BatterySaverActive() && settings_overlay::FrameInterpolationFps()==0;
+    if (active) {
+        const auto now=std::chrono::steady_clock::now();
+        if (last!=std::chrono::steady_clock::time_point{} &&
+            adaptive.sample(std::chrono::duration<double,std::milli>(now-last).count(),stalledForInput)) renderer=true;
+        last=now;
+        settings.renderScale=adaptive.current();
+    } else if (last!=std::chrono::steady_clock::time_point{}) {
+        renderer=true;
+        last={};
+        adaptive=Adaptive720{};
     }
     if (renderer) {
         ApplyRenderer(settings);

@@ -31,6 +31,8 @@ namespace aurora::gx::fifo {
 static Module Log("aurora::gx::fifo");
 
 namespace detail {
+uint64_t sProducerEpoch = 0;
+std::atomic<uint32_t> sSubmittedJobs{0};
 uint8_t* sBufferData = nullptr;
 uint32_t sBufferSize = 0;
 uint32_t sBufferCapacity = 0;
@@ -41,6 +43,7 @@ uint32_t sDlWritePos = 0;
 } // namespace detail
 
 void init() {
+  ++detail::sProducerEpoch;
   constexpr uint32_t initialCapacity = 64 * 1024;
   reset_cp_register_cache();
   free(detail::sBufferData);
@@ -155,6 +158,7 @@ GxThread& gx_thread() {
         {
           std::lock_guard lock(state->mutex);
           state->busy = false;
+          --detail::sSubmittedJobs;
           job.clear();
           state->spare.push_back(std::move(job));
           if (state->jobs.empty()) {
@@ -183,7 +187,9 @@ void hand_off() {
       t.spare.pop_back();
     }
   }
+  ++detail::sProducerEpoch;
   job.assign(detail::sBufferData, detail::sBufferData + detail::sBufferSize);
+  ++detail::sSubmittedJobs;
   detail::sBufferSize = 0;
   {
     std::lock_guard lock(t.mutex);
@@ -276,6 +282,7 @@ void sync_if_threaded() {
     if (t.jobs.empty() && !t.busy) {
       lock.unlock();  // only this thread queues jobs, so the GX thread stays idle meanwhile
       if (detail::sBufferSize != 0) {
+        ++detail::sProducerEpoch;
         process_buffer(detail::sBufferData, detail::sBufferSize);
         detail::sBufferSize = 0;
       }
@@ -297,6 +304,7 @@ void drain() {
     process_buffer(nullptr, 0);
     return;
   }
+  ++detail::sProducerEpoch;
   process_buffer(detail::sBufferData, detail::sBufferSize);
   detail::sBufferSize = 0;
 }
@@ -304,6 +312,7 @@ void drain() {
 const uint8_t* get_buffer_data() { return detail::sBufferData; }
 uint32_t get_buffer_size() { return detail::sBufferSize; }
 void clear_buffer() {
+  ++detail::sProducerEpoch;
   detail::sBufferSize = 0;
 }
 

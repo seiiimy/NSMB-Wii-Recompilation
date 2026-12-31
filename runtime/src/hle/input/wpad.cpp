@@ -593,3 +593,14 @@ extern "C" uint32_t WPADSetSyncDeviceCallback_HLE(uint32_t callback)
 #if 0  // NSMBW: WPADSetSyncDeviceCallback is not linked into NSMBW (was MKW-only)
 PPC_NATIVE_OVERRIDE(801BF640, WPADSetSyncDeviceCallback_HLE, uint32_t, (uint32_t callback), (callback));
 #endif
+
+#include "netplay/vd_boundary.h"
+
+void VDReplay::CaptureWpad(WiiBoundary& b) {
+    b.remember(g_state);
+    for(auto& speaker:g_speakers) {
+        if(speaker.real.load()) {b.reject();return;}
+        b.rememberAtomic(speaker.on);
+        b.rememberAtomic(speaker.muted);
+    }
+}

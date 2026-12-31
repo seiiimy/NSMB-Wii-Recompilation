@@ -14,7 +14,11 @@
 // Packets carry the unacknowledged input history, so a lost datagram costs nothing but a resend.
 // Each frame every device also fingerprints one 1/64th slice of guest memory; the host compares
 // the slices and reports the first frame two devices disagree on.
+namespace VDReplay {class Timeline;struct Game;}
 namespace NetplaySession {
+enum class ReplayResult {Invalid,Waiting,Predicted,Confirmed,RestoreFailed};
+ReplayResult AdvanceReplay(uint64_t sessionId,uint32_t first,uint32_t through,
+                           VDReplay::Timeline&,VDReplay::Game&);
 
 struct Config {
     uint64_t sessionId = 0;
@@ -24,7 +28,7 @@ struct Config {
     uint16_t port = 0;         // local UDP port; 0 = the default port (any free one for clients)
     std::string host;          // clients: the host's "ip[:port]" or name
     // After a restart from a room: drive player 1 from the title through the file select and the
-    // player count (every device does the same, from the game's own state).
+    // player count (the host sends the same navigation to every guest).
     bool autopilot = false;
     int saveFile = 0;
 };
@@ -50,6 +54,7 @@ struct Status {
     uint32_t pingMs[4] = {};   // round trip to each slot (host <-> client)
 };
 Status GetStatus();
+bool HostSaveReady();
 
 // Called on the game thread every ~50 ms while a frame waits for another player, so the host can
 // keep its window alive and show what the game is waiting for.

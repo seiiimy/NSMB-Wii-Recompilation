@@ -1,4 +1,6 @@
+#include "netplay/vd_save.h"
 #include "netplay_start.h"
+#include "netplay/vd_online.h"
 
 #include "aurora_events.h"
 #include "nand_path.h"
@@ -29,11 +31,13 @@ bool RestartGame();
 }
 #endif
 
+namespace VDSave { bool nandIdle(); }
+
 namespace NetplayStart {
 namespace {
 
 std::filesystem::path NetplayDirectory() {
-    return RuntimeConfigFile::ApplicationDataDirectory() / "Netplay";
+    return RuntimeConfigFile::ApplicationDataDirectory() / "Netplay" / "VD";
 }
 std::filesystem::path SessionFile() {
     return NetplayDirectory() / "session.txt";
@@ -44,6 +48,8 @@ std::filesystem::path SessionNand() {
 
 std::vector<std::string> g_names;
 bool g_isHost = false;
+VDSave::File g_hostBaseline;
+std::filesystem::path g_hostTarget;
 
 // The game's save, by its name in this game (a mod may rename it).
 std::filesystem::path SaveFile() {
@@ -99,14 +105,19 @@ std::filesystem::path SaveFile() {
 
 bool Restart(const NetplayLobby::Plan& plan) {
     std::error_code ec;
+    if(!VDSave::quarantine(SessionNand()))return false;
     // A fresh NAND: the runtime's standard seeds (written at boot) plus the host's files.
     std::filesystem::remove_all(SessionNand(), ec);
+    if (ec) return false;
     std::filesystem::create_directories(SessionNand(), ec);
+    if (ec) return false;
     for (const auto& [path, bytes] : plan.nandFiles) {
         const auto target = SessionNand() / std::filesystem::u8path(path);
         std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) return false;
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
         if (!out) {
             RT_LOGF(RT_TAG_RUNTIME, "netplay: could not write %s\n", path.c_str());
             return false;
@@ -118,10 +129,14 @@ bool Restart(const NetplayLobby::Plan& plan) {
     session << "slot=" << static_cast<int>(plan.localSlot) << "\n";
     session << "players=" << static_cast<int>(plan.players) << "\n";
     session << "delay=" << plan.inputDelay << "\n";
+    if (VDOnline::Active()) {
+        if (!VDOnline::Prepare(plan.sessionId)) { session.close(); std::filesystem::remove(SessionFile(), ec); return false; }
+        session << "vd=1\n";
+    }
     session << "host=" << plan.host << "\n";
     session << "file=" << plan.saveFile << "\n";
     for (const auto& name : plan.names) {
-        session << "name=" << name << "\n";
+        session << "name=" << name.substr(0,name.find_first_of("\r\n")) << "\n";
     }
     session.close();
     if (!session) {
@@ -137,39 +152,9 @@ std::filesystem::path HostMarker() {
     return SessionNand() / ".host";
 }
 
-// A host that closed the game during a session never went through EndSession: bring the session's
-// save back now, before anything reads the NAND. The marker names the save and where it goes, so
-// the session's game gets it back even when another game (the original, a mod) starts first.
 void RecoverHostSave() {
-    std::error_code ec;
-    std::ifstream marker(HostMarker());
-    if (!marker) {
-        return;
-    }
-    std::filesystem::path save = SaveFile();
-    std::filesystem::path mine;
-    std::string line;
-    while (std::getline(marker, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
-            line.pop_back();
-        }
-        if (line.rfind("save=", 0) == 0) {
-            save = std::filesystem::u8path(line.substr(5));
-        } else if (line.rfind("to=", 0) == 0) {
-            mine = std::filesystem::u8path(line.substr(3));
-        }
-    }
-    marker.close();
-    if (mine.empty()) {
-        mine = RuntimeNandPath::ResolveNandRootPath() / save;  // a marker from before it named them
-    }
-    const auto played = SessionNand() / save;
-    if (std::filesystem::exists(played, ec)) {
-        std::filesystem::copy_file(played, mine, std::filesystem::copy_options::overwrite_existing, ec);
-        RT_LOGF(RT_TAG_RUNTIME, "netplay: kept the save from the last session you hosted, %s (%s)\n",
-                RuntimeConfigFile::PathToUtf8(mine).c_str(), ec ? ec.message().c_str() : "ok");
-    }
-    std::filesystem::remove(HostMarker(), ec);
+    if(!VDSave::quarantine(SessionNand()))
+        RT_LOGF(RT_TAG_RUNTIME,"netplay: unfinished session retained, recovery directory unavailable\n");
 }
 
 bool TakePendingSession(NetplaySession::Config& config, int& saveFile) {
@@ -213,15 +198,25 @@ bool TakePendingSession(NetplaySession::Config& config, int& saveFile) {
     config.host = values["host"];
     saveFile = std::atoi(values["file"].c_str());
     if (config.sessionId == 0 || config.playerCount < 2 || config.localSlot >= config.playerCount ||
-        config.inputDelay == 0 || (config.localSlot != 0 && config.host.empty())) {
+        config.playerCount>4 || config.inputDelay>30 || saveFile<0 || saveFile>2 || config.inputDelay == 0 || (config.localSlot != 0 && config.host.empty())) {
+        return false;
+    }
+    if (values["vd"] == "1" && !VDOnline::Resume(config.sessionId, config.localSlot == 0)) {
+        RT_LOGF(RT_TAG_RUNTIME, "VD Online: failed to resume embedded session\n");
         return false;
     }
     g_names = names;
     g_isHost = config.localSlot == 0;
     if (g_isHost) {
-        std::ofstream(HostMarker()) << "save=" << RuntimeConfigFile::PathToUtf8(SaveFile()) << "\n"
-                                    << "to=" << RuntimeConfigFile::PathToUtf8(
-                                           RuntimeNandPath::ResolveNandRootPath() / SaveFile()) << "\n";
+        g_hostTarget=RuntimeNandPath::ResolveNandRootPath()/SaveFile();
+        std::ofstream marker(HostMarker(),std::ios::trunc);
+        marker<<"session="<<config.sessionId<<"\n";
+        marker.close();
+        if(!marker || !VDSave::read(SessionNand()/SaveFile(),g_hostBaseline)){
+            g_isHost=false;
+            VDOnline::Close();
+            return false;
+        }
     }
     RuntimeNandPath::NandRootOverride() = SessionNand();
     return true;
@@ -232,18 +227,17 @@ const std::vector<std::string>& SessionNames() {
 }
 
 void PrepareToLeave() {
-    // The host keeps what was played: the session's save goes back over the player's own.
-    if (g_isHost) {
-        std::error_code markerError;
-        std::filesystem::remove(HostMarker(), markerError);
-        std::error_code ec;
-        RuntimeNandPath::NandRootOverride().clear();
-        const auto mine = RuntimeNandPath::ResolveNandRootPath() / SaveFile();
-        const auto played = SessionNand() / SaveFile();
-        if (std::filesystem::exists(played, ec)) {
-            std::filesystem::copy_file(played, mine, std::filesystem::copy_options::overwrite_existing, ec);
-            RT_LOGF(RT_TAG_RUNTIME, "netplay: kept the session's save (%s)\n", ec ? ec.message().c_str() : "ok");
+    if(g_isHost){
+        g_isHost=false;
+        const auto played=SessionNand()/SaveFile();
+        const auto canPublish=[] {return VDSave::nandIdle() && NetplaySession::HostSaveReady();};
+        if(VDSave::commit(played,g_hostTarget,g_hostBaseline,canPublish)){
+            std::error_code markerError;
+            std::filesystem::remove(HostMarker(),markerError);
+        }else{
+            RT_LOGF(RT_TAG_RUNTIME,"netplay: original save unchanged, preserving session for recovery\n");
         }
+        RuntimeNandPath::NandRootOverride().clear();
     }
     std::error_code ec;
     std::filesystem::remove(SessionFile(), ec);

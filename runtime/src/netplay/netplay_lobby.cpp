@@ -1,4 +1,5 @@
 #include "netplay_lobby.h"
+#include "netplay/vd_online.h"
 
 #include "nand_path.h"
 #include "netplay/net_socket.h"
@@ -194,6 +195,7 @@ std::vector<uint8_t> Header(Type type, uint64_t roomId) {
 // NSMBW_NET_TAILSCALE_ONLY=1 (Android: debug.nsmbw.tsonly): no broadcasts, and anything not from a
 // Tailscale address is ignored, as if the devices were on different networks. For testing.
 bool TailscaleOnly() {
+    if (VDOnline::Active()) return false;
     static const bool only = [] {
         const char* value = std::getenv("NSMBW_NET_TAILSCALE_ONLY");
         return value != nullptr && std::string(value) == "1";
@@ -277,12 +279,14 @@ bool RememberHostText(const std::string& text) {
 }
 
 void RememberHost(const Netplay::Address& address) {
+    if (VDOnline::Active()) return;
     RememberHostText(Netplay::IpToString(address.ip));
 }
 
 // The known devices' Tailscale addresses, passed on so that every device on the tailnet that runs
 // the game learns the others through whichever one it meets.
 void WriteSharedDevices(Writer& w) {
+    if (VDOnline::Active()) { w.U8(0); return; }
     std::vector<uint32_t> ips;
     for (const auto& host : RememberedHosts()) {
         Netplay::Address address;
@@ -464,6 +468,7 @@ void LearnLocked(State& s, uint32_t ip) {
 
 // The devices another one passed on (WriteSharedDevices); older builds send none.
 void ReadSharedLocked(State& s, Reader& r) {
+    if (VDOnline::Active()) return;
     const uint8_t count = r.U8();
     for (uint8_t i = 0; i < count && i < kMaxShared; ++i) {
         const uint32_t ip = r.U32();
@@ -808,11 +813,18 @@ void MemberPacketLocked(State& s, const Netplay::Address& from, uint8_t type, ui
             plan.names.push_back(r.Str());
         }
         const uint8_t files = r.U8();
+        if (r.bad || !plan.sessionId || plan.players<2 || plan.players>4 ||
+            !plan.localSlot || plan.localSlot>=plan.players || names!=plan.players ||
+            plan.inputDelay<1 || plan.inputDelay>30 || plan.saveFile<0 || plan.saveFile>2 ||
+            files>std::size(kNandFiles)) return;
+        std::set<std::string> seen;
         std::vector<std::pair<std::string, uint32_t>> manifest;
         uint32_t total = 0;
         for (uint8_t i = 0; i < files; ++i) {
             const std::string path = r.Str();
             const uint32_t size = r.U32();
+            if (r.bad || size>kMaxChunks*kChunk-total || !seen.insert(path).second ||
+                std::find(std::begin(kNandFiles),std::end(kNandFiles),path)==std::end(kNandFiles)) return;
             manifest.emplace_back(path, size);
             total += size;
         }
@@ -835,7 +847,8 @@ void MemberPacketLocked(State& s, const Netplay::Address& from, uint8_t type, ui
     if (type == kData && s.phase == Phase::Starting) {
         const uint32_t offset = r.U32();
         const uint16_t size = r.U16();
-        if (r.bad || offset % kChunk != 0 || offset + size > s.blob.size() || r.pos + size > r.n) {
+        if (r.bad || offset % kChunk != 0 || offset>=s.blob.size() ||
+            size!=std::min(kChunk,s.blob.size()-offset) || r.pos + size > r.n) {
             return;
         }
         std::memcpy(s.blob.data() + offset, r.p + r.pos, size);
@@ -871,7 +884,7 @@ void MemberTickLocked(State& s) {
                 Send(s, s.direct, kDiscover, 0, shared.data);
             }
         }
-        if (s.direct.Valid() && now - s.directSince > kTimeout) {
+        if (!VDOnline::Active() && s.direct.Valid() && now - s.directSince > kTimeout) {
             s.message = "No room answered at that address.";
             s.direct = {};
         }
@@ -1007,6 +1020,7 @@ void StopLocked(State& s, std::unique_lock<std::mutex>& lock) {
 std::atomic<bool> g_refreshing{false};
 
 void RefreshTargets() {
+    if (VDOnline::Active()) return;
     if (g_refreshing.exchange(true)) {
         return;
     }
@@ -1059,7 +1073,7 @@ std::vector<uint32_t> OwnIps() {
 }
 
 void NoteOwnAddresses(State& s) {
-    s.ownIps = OwnIps();
+    if (VDOnline::Active()) s.ownIps.clear(); else s.ownIps = OwnIps();
 }
 
 bool OpenSocket(State& s, uint16_t port) {
@@ -1237,8 +1251,15 @@ void Start() {
     }
     plan.players = static_cast<uint8_t>(1 + s.members.size());
     plan.localSlot = 0;
-    // Enough frames of input delay to cover half a round trip (clients' input goes through the host).
-    plan.inputDelay = std::clamp<uint32_t>((worstRtt / 2 + 12 + 16) / 17, 2, 8);
+    // A guest-to-guest frame crosses both links via the host.
+    uint32_t second=0;
+    bool skipped=false;
+    for (const auto& m:s.members) {
+        if (!skipped && m.rttMs==worstRtt) { skipped=true; continue; }
+        second=std::max(second,m.rttMs);
+    }
+    const uint64_t pathMs=(uint64_t(worstRtt)+second+1)/2;
+    plan.inputDelay=static_cast<uint32_t>(std::clamp<uint64_t>(((pathMs+12)*60+999)/1000,2,8));
     plan.saveFile = s.saveFile;
     plan.names = {Netplay::DeviceName()};
     for (const auto& m : s.members) {

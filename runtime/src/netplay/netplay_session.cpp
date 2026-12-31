@@ -1,5 +1,9 @@
+#include "adaptive_720.h"
 #include "netplay/game_menus.h"
 #include "netplay_session.h"
+#include "netplay/vd_replay.h"
+#include "netplay/vd_online.h"
+#include "netplay/vd_pad_window.h"
 
 #include "det_clock.h"
 #include "frame_input.h"
@@ -18,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -68,7 +73,7 @@ bool SameRecord(const InputRecord& a, const InputRecord& b) {
     if (!a.connected) {
         return true;
     }
-    return std::memcmp(&a.sample, &b.sample, sizeof(KpadSample)) == 0;
+    return VDReplay::Input{a.connected,a.kind,a.sample} == VDReplay::Input{b.connected,b.kind,b.sample};
 }
 
 // A neutral, connected sideways remote: what every player holds before their first input arrives.
@@ -191,6 +196,15 @@ bool ReadRecord(Reader& r, InputRecord& record, const InputRecord* previous) {
     return !r.bad;
 }
 
+// Local simulation uses exactly the fields and bit widths transmitted to peers.
+InputRecord CanonicalInput(const InputRecord& raw) {
+    Writer w;
+    WriteRecord(w,raw,nullptr);
+    Reader r{w.data,w.size};
+    InputRecord result{};
+    return !w.overflow && ReadRecord(r,result,nullptr) ? result : Neutral();
+}
+
 // ---- session state ----
 struct SlotState {
     SlotState() { frames.fill(kNone); }
@@ -210,11 +224,16 @@ struct SlotState {
 };
 
 struct RemoteState {
+    uint32_t matched=kNone;
     Netplay::Address address{};
     bool heard = false;
     Clock::time_point lastHeard{};
     // What this remote has of each slot (from its acknowledgements).
     std::array<uint32_t, kMaxSlots> acked{kNone, kNone, kNone, kNone};
+    // Peers may reach a retrace before this machine. Compare when both hashes exist.
+    std::array<uint64_t,kRing> ahead{};
+    std::array<uint32_t,kRing> pending{};
+    RemoteState() { pending.fill(kNone); }
     uint32_t theirTimeMs = 0;            // their send time, echoed back for RTT
     Clock::time_point theirTimeAt{};
     uint32_t rttMs = 0;
@@ -223,6 +242,10 @@ struct RemoteState {
 
 struct Session {
     Session() { hashFrames.fill(kNone); }
+    // Only the controller task has a deterministic replay contract. The Wii
+    // scheduler still consumes confirmed packets and is never rewound here.
+    std::unique_ptr<VDReplay::PadWindow> pads;
+    uint32_t padOrigin=kNone;
     Config config;
     Netplay::UdpSocket socket;
     Netplay::Address hostAddress{};
@@ -276,47 +299,41 @@ void SendInputLocked(Session& s, int remoteSlot) {
     }
     // Which slots this packet carries: a client sends its own; the host relays everyone's but the
     // receiver's own.
-    std::vector<int> carried;
-    if (s.IsHost()) {
-        for (int slot = 0; slot < s.config.playerCount; ++slot) {
-            if (slot != remoteSlot) {
-                carried.push_back(slot);
-            }
-        }
-    } else {
-        carried.push_back(s.config.localSlot);
+    // A changing Classic sample is 45 bytes. Never drop a whole block on overflow:
+    // reserve the 28-byte trailer and divide the remaining space among active slots.
+    std::array<int,kMaxSlots> carried{};
+    int active = 0;
+    for (int slot=0; slot<s.config.playerCount; ++slot) {
+        if (s.IsHost() ? slot==remoteSlot : slot!=s.config.localSlot) continue;
+        const auto last=s.slots[slot].contiguous;
+        const uint32_t first=std::max(remote.acked[slot]+1u,s.config.inputDelay);
+        if (last!=kNone && first<=last) carried[active++]=slot;
     }
-    const size_t countPos = w.size;
+    const size_t countPos=w.size;
     w.U8(0);
-    uint8_t blocks = 0;
-    for (int slot : carried) {
-        const SlotState& state = s.slots[slot];
-        if (state.contiguous == kNone) {
-            continue;
-        }
-        const uint32_t acked = remote.acked[slot];
-        uint32_t first = acked == kNone ? 0 : acked + 1;
-        // Frames below the input delay are implicit; nobody sends them.
-        first = std::max(first, s.config.inputDelay);
-        if (first > state.contiguous) {
-            continue;
-        }
-        const uint32_t last = std::min(state.contiguous, first + kMaxFramesPerBlock - 1);
-        const size_t blockStart = w.size;
+    uint8_t blocks=0;
+    for (int i=0; i<active; ++i) {
+        const int slot=carried[i];
+        const auto& state=s.slots[slot];
+        const uint32_t first=std::max(remote.acked[slot]+1u,s.config.inputDelay);
+        const size_t limit=w.size+(1200u-28u-w.size)/size_t(active-i);
+        const size_t start=w.size;
         w.U8(static_cast<uint8_t>(slot));
         w.U32(first);
-        w.U8(static_cast<uint8_t>(last - first + 1));
-        const InputRecord* previous = nullptr;
-        for (uint32_t f = first; f <= last; ++f) {
-            const InputRecord& record = state.records[f % kRing];
-            WriteRecord(w, record, previous);
-            previous = &record;
+        w.U8(0);
+        uint8_t count=0;
+        const InputRecord* previous=nullptr;
+        for (;count<kMaxFramesPerBlock && first+count<=state.contiguous;++count) {
+            const uint32_t f=first+count;
+            if (!state.Has(f)) break;
+            const auto& record=state.records[f%kRing];
+            const size_t before=w.size;
+            WriteRecord(w,record,previous);
+            if (w.overflow || w.size>limit) { w.size=before; w.overflow=false; break; }
+            previous=&record;
         }
-        if (w.overflow) {
-            w.overflow = false;
-            w.size = blockStart;
-            break;
-        }
+        if (!count) { w.size=start; continue; }
+        w.data[start+5]=count;
         ++blocks;
     }
     w.data[countPos] = blocks;
@@ -347,8 +364,19 @@ void SendAllLocked(Session& s) {
 }
 
 void NoteHash(Session& s, uint32_t frame, uint64_t hash, int fromSlot) {
-    if (frame == kNone || s.hashFrames[frame % kRing] != frame) {
-        return;  // not computed here yet (or too old to compare)
+    if (frame == kNone) return;
+    if (s.hashFrames[frame % kRing] != frame) {
+        if (frame>=s.frame && frame-s.frame<kRing/2) {
+            auto& peer=s.remotes[fromSlot];
+            peer.ahead[frame%kRing]=hash;
+            peer.pending[frame%kRing]=frame;
+        }
+        return;
+    }
+    if(s.hashes[frame % kRing]==hash){
+        auto& matched=s.remotes[fromSlot].matched;
+        if(matched==kNone || frame>matched)matched=frame;
+        return;
     }
     if (s.hashes[frame % kRing] != hash && (s.desyncFrame == 0 || frame < s.desyncFrame)) {
         s.desyncFrame = frame == 0 ? 1 : frame;
@@ -396,10 +424,17 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
     if (type != kInput) {
         return;
     }
+    auto nextAck=remote.acked;
     for (int slot = 0; slot < kMaxSlots; ++slot) {
-        remote.acked[slot] = r.U32();
+        const uint32_t ack=r.U32();
+        if (ack!=kNone && ack<=s.slots[slot].contiguous &&
+            (nextAck[slot]==kNone || ack>nextAck[slot])) nextAck[slot]=ack;
     }
     const uint8_t blocks = r.U8();
+    if (blocks>kMaxSlots) return;
+    struct Pending { uint32_t frame; uint8_t slot; InputRecord record; };
+    static thread_local std::array<Pending,kMaxSlots*kMaxFramesPerBlock> queue;
+    size_t queued=0;
     bool newInput = false;
     for (uint8_t b = 0; b < blocks && !r.bad; ++b) {
         const uint8_t slot = r.U8();
@@ -408,6 +443,7 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
         // A client may only speak for itself; the host speaks for everyone but the receiver.
         const bool allowed = slot < s.config.playerCount && slot != s.config.localSlot &&
                              (s.IsHost() ? slot == fromSlot : true);
+        if (!allowed || !count || count>kMaxFramesPerBlock || first>kNone-count) return;
         InputRecord previous{};
         bool havePrevious = false;
         for (uint8_t i = 0; i < count; ++i) {
@@ -415,14 +451,18 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
             if (!ReadRecord(r, record, havePrevious ? &previous : nullptr)) {
                 return;
             }
+            if (record.kind==3 && slot!=0) return;
             previous = record;
             havePrevious = true;
             const uint32_t frame = first + i;
-            if (allowed && !s.slots[slot].Has(frame) && frame + kRing > s.frame + kRing / 2 &&
-                frame >= s.config.inputDelay) {
-                s.slots[slot].Put(frame, record);
-                newInput = true;
-            }
+            // Simulation may be ahead of confirmation. Retain missing reports
+            // within the replay horizon, never rewrite acknowledged history.
+            const uint32_t floor=s.frame-std::min(s.frame,uint32_t(VDReplay::MAX_BACK));
+            const auto high=s.slots[slot].contiguous;
+            if (frame>=s.config.inputDelay && frame>=floor &&
+                (frame<s.frame || frame-s.frame<kRing/2) &&
+                (high==kNone || frame>high) && !s.slots[slot].Has(frame))
+                queue[queued++]={frame,slot,record};
         }
     }
     const uint32_t hashFrame = r.U32();
@@ -433,6 +473,15 @@ void HandlePacket(Session& s, const Netplay::Address& from, const uint8_t* data,
     const uint32_t reportedDesync = r.U32();
     if (r.bad) {
         return;
+    }
+    if (r.pos!=size) return;
+    remote.acked=nextAck;
+    for(size_t i=0;i<queued;++i) {
+        const auto& q=queue[i];
+        if (!s.slots[q.slot].Has(q.frame)) {
+            s.slots[q.slot].Put(q.frame,q.record);
+            newInput=true;
+        }
     }
     NoteHash(s, hashFrame, hash, fromSlot);
     if (!s.IsHost() && reportedDesync != 0 && s.desyncFrame == 0) {
@@ -507,7 +556,13 @@ uint64_t HashSlice(uint32_t frame) {
     constexpr uint64_t kSlice = kTotal / kHashSlices;
     const uint64_t begin = (frame % kHashSlices) * kSlice;
     const uint64_t end = begin + kSlice;
-    XXH3_state_t* state = XXH3_createState();
+    // Reuse state across retraces. No allocation on the frame path after initialization.
+    static thread_local std::unique_ptr<XXH3_state_t,decltype(&XXH3_freeState)>
+        scratch(XXH3_createState(),&XXH3_freeState);
+    XXH3_state_t* state = scratch.get();
+#ifndef VD_LOCAL_TEST
+    if (!state) throw std::bad_alloc();
+#endif
     XXH3_64bits_reset(state);
     const auto add = [&](uint32_t base, uint64_t from, uint64_t to) {
         if (from < to && Memory::Contains(base + static_cast<uint32_t>(from), static_cast<size_t>(to - from))) {
@@ -518,14 +573,12 @@ uint64_t HashSlice(uint32_t frame) {
     add(0x80000000u, std::min(begin, kMem1), std::min(end, kMem1));
     add(0x90000000u, std::max(begin, kMem1) - kMem1, std::max(end, kMem1) - kMem1);
     const uint64_t hash = XXH3_64bits_digest(state);
-    XXH3_freeState(state);
     return hash;
 }
 
-// After a restart every device boots to the title. Until the host's player count is picked, player
-// 1's input comes from here instead of the host's remote, on every device alike (it reads nothing
-// but the game's own state, which is the same everywhere): the title, the host's file, the number of
-// players. The other remotes stay at rest until then; afterwards everyone plays.
+// Only the host reads menu state. Kind 3 carries its navigation as an ordinary
+// delayed Remote sample. Guests never issue competing menu commands.
+constexpr uint8_t kMenuRemote=3;
 struct Autopilot {
     bool active = false;
     int saveFile = 0;
@@ -606,18 +659,61 @@ void FrameSource(uint32_t retrace, FrameInput::Frame& frame) {
         mine = Neutral();  // a player always has a remote in the session
     }
 
+    uint32_t navigation=0;
+    if (s.IsHost() && AutopilotButtons(retrace,s.config.playerCount,navigation)) {
+        mine=Neutral();
+        mine.kind=kMenuRemote;
+        mine.sample.hold=navigation;
+    }
+
     std::unique_lock<std::mutex> lock(s.mutex);
     s.frame = retrace;
     s.hashes[retrace % kRing] = hash;
     s.hashFrames[retrace % kRing] = retrace;
     s.latestHashFrame = retrace;
+    for (int i=0;i<s.config.playerCount;++i) {
+        auto& peer=s.remotes[i];
+        if (peer.pending[retrace%kRing]!=retrace) continue;
+        peer.pending[retrace%kRing]=kNone;
+        NoteHash(s,retrace,peer.ahead[retrace%kRing],i);
+    }
     SlotState& own = s.slots[s.config.localSlot];
     if (own.contiguous == kNone) {
         own.contiguous = s.config.inputDelay - 1;  // frames below the delay are implicit
     }
-    own.Put(retrace + s.config.inputDelay, mine);
+    own.Put(retrace + s.config.inputDelay, CanonicalInput(mine));
     SendAllLocked(s);
 
+    auto collect = [&](uint32_t at,bool seed) {
+        VDReplay::PadWindow::Command cmd{};
+        cmd.players=s.config.playerCount;
+        for (int i=0;i<cmd.players;++i) {
+            auto& slot=s.slots[i];
+            const bool known=slot.Has(at);
+            if(!known && !seed)continue;
+            const auto r=known ? slot.records[at%kRing] : Neutral();
+            cmd.received|=uint8_t(1u<<i);
+            cmd.pads[i]={r.connected,r.kind,r.sample};
+        }
+        return cmd;
+    };
+    auto fallback = [&] {
+        RT_LOGF(RT_TAG_RUNTIME,"VD: using direct confirmed pads from retrace %u\n",retrace);
+        s.pads.reset();
+    };
+    if (s.pads && retrace>=s.config.inputDelay) {
+        if (s.padOrigin==kNone || !s.pads->covers(retrace)) {
+            if(s.pads->begin(retrace,collect(retrace-1,true)))s.padOrigin=retrace;
+            else fallback();
+        }
+        // Prepare the next local inputs already in the delay queue. Unknown
+        // channels keep their last report until their packets are confirmed.
+        if(s.pads){
+            uint32_t count=0;
+            while(count<=s.config.inputDelay && s.pads->covers(retrace+count))++count;
+            if(!s.pads->submitRange(retrace,count,[&](uint32_t at){return collect(at,false);}))fallback();
+        }
+    }
     // Wait for every slot's input for this frame.
     bool waited = false;
     for (;;) {
@@ -658,32 +754,42 @@ void FrameSource(uint32_t retrace, FrameInput::Frame& frame) {
                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(waitedFor).count()));
         }
     }
+    if(waited)DisplaySettings::NoteNetworkWait();
     s.waitingFor = -1;
 
+    const VDReplay::PadWindow::Result* prepared=nullptr;
+    if (s.pads && retrace>=s.config.inputDelay) {
+        if(s.pads->submit(retrace,collect(retrace,false)))prepared=s.pads->get(retrace);
+        if(!prepared)fallback();
+    }
     for (uint32_t chan = 0; chan < frame.size(); ++chan) {
         FrameInput::Remote& remote = frame[chan];
         remote = {};
         if (chan >= s.config.playerCount) {
             continue;
         }
-        const InputRecord record =
+        InputRecord record =
             retrace < s.config.inputDelay ? Neutral() : s.slots[chan].records[retrace % kRing];
+        if (prepared) {
+            const auto& value=prepared->pads[chan];
+            const bool menu=chan && s.slots[0].records[retrace%kRing].kind==kMenuRemote;
+            const auto expected=menu ? Neutral() : record;
+            const InputRecord candidate{value.connected,value.kind,value.sample};
+            if(SameRecord(candidate,expected))record=candidate;
+            else {prepared=nullptr;fallback();}
+        }
         remote.connected = record.connected;
         remote.kind = KindFromCode(record.kind);
         remote.sample = record.sample;
         remote.sample.hasNunchuk = record.connected && record.kind == 1;
         remote.sample.hasClassic = record.connected && record.kind == 2;
     }
-    uint32_t autopilot = 0;
-    if (AutopilotButtons(retrace, s.config.playerCount, autopilot)) {
-        for (uint32_t chan = 0; chan < s.config.playerCount && chan < frame.size(); ++chan) {
-            FrameInput::Remote& remote = frame[chan];
-            remote.connected = true;
-            remote.kind = WiiRemoteInput::Kind::Remote;
-            remote.sample = Neutral().sample;
-            if (chan == 0) {
-                remote.sample.hold = autopilot;
-            }
+    if (retrace>=s.config.inputDelay &&
+        s.slots[0].records[retrace%kRing].kind==kMenuRemote) {
+        for (uint32_t chan=1;chan<s.config.playerCount;++chan) {
+            frame[chan].connected=true;
+            frame[chan].kind=WiiRemoteInput::Kind::Remote;
+            frame[chan].sample=Neutral().sample;
         }
     }
     lock.unlock();
@@ -752,8 +858,16 @@ bool Start(const Config& config) {
     if (g_session != nullptr) {
         return true;
     }
+    if (!config.sessionId || config.playerCount<2 || config.playerCount>kMaxSlots ||
+        config.localSlot>=config.playerCount || config.inputDelay<1 || config.inputDelay>30 ||
+        config.saveFile<0 || config.saveFile>2) return false;
     auto* s = new Session();
     s->config = config;
+#if defined(_WIN32)
+    // Development build only. Direct mode is also used when no scheduler fiber exists.
+    if (VDOnline::Active() && std::getenv("NSMBW_VD_DIRECT_PADS")==nullptr)
+        s->pads=std::make_unique<VDReplay::PadWindow>();
+#endif
     if (!s->IsHost() && !Netplay::ResolveAddress(config.host, Netplay::kDefaultPort, s->hostAddress)) {
         RT_LOGF(RT_TAG_RUNTIME, "netplay: cannot resolve the host '%s'\n", config.host.c_str());
         delete s;
@@ -776,7 +890,8 @@ bool Start(const Config& config) {
         s->slots[slot].contiguous = config.inputDelay - 1;
     }
     g_session = s;
-    g_autopilot.active = config.autopilot;
+    g_autopilot = {};
+    g_autopilot.active = s->IsHost() && config.autopilot;
     g_autopilot.saveFile = config.saveFile;
     DetClock::Enable();
     FrameInput::SetSource(&FrameSource);
@@ -796,6 +911,61 @@ bool Active() {
 
 void SetStallHandler(StallHandler handler) {
     g_stallHandler = handler;
+}
+
+// The owner of a replayable machine calls this at its own frame boundary.
+// The transport only copies confirmed data under the lock. In particular,
+// restoring guest memory and executing guest callbacks never holds the lock.
+ReplayResult AdvanceReplay(uint64_t sessionId,uint32_t first,uint32_t through,
+                           VDReplay::Timeline& timeline,VDReplay::Game& game){
+    if(!Active() || !g_session || !sessionId || first>through ||
+       through-first>=uint32_t(INT32_MAX-VDReplay::MAX_BACK))return ReplayResult::Invalid;
+    const int target=int(through-first);
+    auto& s=*g_session;
+    {
+        std::lock_guard guard(s.mutex);
+        if(s.config.sessionId!=sessionId || s.desyncFrame || s.lostSlot>=0 || s.stop.load() ||
+           s.config.playerCount!=timeline.playerCount() || s.config.localSlot!=timeline.localSlot() ||
+           first<s.config.inputDelay || through>s.frame || s.frame-through>=kRing/2)
+            return ReplayResult::Invalid;
+        for(int i=0;i<s.config.playerCount;++i){
+            const auto& slot=s.slots[i];
+            for(int step=timeline.known(i)+1;step<=target;++step){
+                const auto at=first+uint32_t(step);
+                if(s.frame-at>=kRing/2)return ReplayResult::Invalid;
+                if(!slot.Has(at))break;
+                if(i && !s.slots[0].Has(at))break;
+                const bool menu=i && s.slots[0].records[at%kRing].kind==kMenuRemote;
+                auto record=menu?Neutral():slot.records[at%kRing];
+                if(!timeline.put(i,step,{record.connected,record.kind,record.sample}))return ReplayResult::Invalid;
+            }
+        }
+        if(timeline.known(s.config.localSlot)<target)return ReplayResult::Waiting;
+    }
+    VDReplay::Plan plan;
+    if(!timeline.plan(target,&plan)){
+        return timeline.solid()>=target?ReplayResult::Confirmed:ReplayResult::Waiting;
+    }
+    timeline.run(game,&plan);
+    timeline.done(plan);
+    if(plan.failed)return ReplayResult::RestoreFailed;
+    if(timeline.solid()>=0)game.forget_before(timeline.solid()+1);
+    return timeline.solid()>=target?ReplayResult::Confirmed:ReplayResult::Predicted;
+}
+
+bool HostSaveReady() {
+    if(!Active())return false;
+    Session& s=*g_session;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if(!s.IsHost() || s.waitingFor>=0 || s.lostSlot>=0 || s.desyncFrame || s.frame<s.config.inputDelay)return false;
+    for(int i=0;i<s.config.playerCount;++i){
+        if(s.slots[i].contiguous==kNone || s.slots[i].contiguous<s.frame)return false;
+        if(!i)continue;
+        const auto& r=s.remotes[i];
+        if(r.matched==kNone || r.matched>s.frame || s.frame-r.matched>VDReplay::MAX_BACK ||
+           Clock::now()-r.lastHeard>std::chrono::seconds(2))return false;
+    }
+    return true;
 }
 
 Status GetStatus() {

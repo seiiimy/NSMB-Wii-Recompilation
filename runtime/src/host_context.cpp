@@ -1,4 +1,5 @@
 #include "host_context.h"
+#include "netplay/vd_boundary.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -58,12 +59,14 @@ void ShutdownScheduler(Handle scheduler)
 
 Handle Create(std::size_t stackSize, Entry entry, void* argument)
 {
+    VDReplay::invalidateContinuation();
     return CreateFiber(stackSize, entry, argument);
 }
 
 void Destroy(Handle context)
 {
     if (context) {
+        VDReplay::invalidateContinuation();
         DeleteFiber(context);
     }
 }
@@ -75,6 +78,7 @@ bool IsCurrent(Handle context)
 
 void Switch(Handle target)
 {
+    VDReplay::invalidateContinuation();
     SwitchToFiber(target);
 }
 

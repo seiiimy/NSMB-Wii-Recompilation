@@ -64,12 +64,10 @@ static size_t g_pipelinesPerFrame = 0;
 // Keep first-use compilation bounded. The render command stream remains ordered;
 // it waits for a queued pipeline only when the corresponding draw is consumed.
 constexpr size_t MaxQueuedPipelineBuilds = 256;
-// First-use compilation works best as a short parallel burst. Leave two logical processors for the
-// render and game threads, and cap large hosts to limit driver submissions and memory use.
+// Keep a worker available for the current frame during cache warmup on the 8-thread host.
 constexpr size_t ReservedLogicalProcessors = 2;
-constexpr size_t MaxPipelineWorkers = 22;
-// Cached clear and GX pipelines are prewarmed using the full worker pool.
-constexpr size_t MaxBackgroundPipelineWorkers = MaxPipelineWorkers;
+constexpr size_t MaxPipelineWorkers = 3;
+constexpr size_t MaxBackgroundPipelineWorkers = 2;
 // For synchronous pipeline fallback (OpenGL)
 #ifdef NDEBUG
 constexpr size_t BuildPipelinesPerFrame = 5;

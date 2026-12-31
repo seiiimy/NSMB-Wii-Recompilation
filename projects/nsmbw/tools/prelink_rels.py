@@ -181,7 +181,7 @@ def link(raws, first=IMAGE_BASE[1], expected=IMAGE_BASE, log=print):
     return Linked(mods, mem, base, end, counts)
 
 
-def build(dol_bytes, raws, va=None, canonical=None, log=print):
+def build(dol_bytes, raws, va=None, canonical=None, log=print, *, e2=False):
     """Links, applies p1_character.py and wraps the result. va: E1 -> this version's addresses (None
     for E1). canonical: (E1 main.dol bytes, E1 RELs) for p1_character's precondition, needed with va.
     Returns (synthetic REL, patched main.dol, layout)."""
@@ -217,7 +217,16 @@ def build(dol_bytes, raws, va=None, canonical=None, log=print):
         else:
             wr32(addr, value)
 
-    if va is not None:
+    if e2:
+        # Fingerprint the 86 mapped words before touching the input image.
+        sites = [(a, va(a)) for a in p1_character.patch_sites()]
+        if any(t is None or t % 4 for _, t in sites):
+            sys.exit("E2: invalid character patch address")
+        check = hashlib.sha256(b"".join(struct.pack(">III", a, t, patch_rd32(t)) for a, t in sites))
+        if check.hexdigest() != "1f0327d63d0b2d7d82c0cb6efca8ace025ac22f2646a1e747de774d157a4c8cf":
+            sys.exit("E2: unexpected character patch sites")
+        log(f"E2: verified {len(sites)} patch sites")
+    elif va is not None:
         if canonical is None:
             sys.exit("p1_character needs the clean E1 game to check its patch sites against (--canonical-game)")
         e1_dol, e1_raws = canonical

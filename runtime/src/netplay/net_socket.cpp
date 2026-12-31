@@ -1,4 +1,5 @@
 #include "netplay/net_socket.h"
+#include "netplay/vd_online.h"
 
 #include "runtime_log.h"
 
@@ -161,6 +162,13 @@ UdpSocket::~UdpSocket() {
 
 bool UdpSocket::Open(uint16_t port) {
     Close();
+#ifdef _WIN32
+    if (VDOnline::Active()) {
+        m_vd = true;
+        m_port = port;
+        return true;
+    }
+#endif
     if (!EnsureWinsock()) {
         return false;
     }
@@ -209,6 +217,7 @@ bool UdpSocket::Open(uint16_t port) {
 }
 
 void UdpSocket::Close() {
+    if (m_vd) { m_vd = false; m_port = 0; return; }
     if (m_socket != -1) {
         CloseNative(Native(m_socket));
         m_socket = -1;
@@ -218,10 +227,13 @@ void UdpSocket::Close() {
 }
 
 bool UdpSocket::IsOpen() const {
-    return m_socket != -1;
+    return m_vd || m_socket != -1;
 }
 
 bool UdpSocket::SendTo(const Address& to, const void* data, size_t size) {
+#ifdef _WIN32
+    if (m_vd) return VDOnline::Send(to, data, size);
+#endif
     if (!IsOpen() || !to.Valid()) {
         return false;
     }
@@ -252,6 +264,9 @@ bool UdpSocket::SendTo(const Address& to, const void* data, size_t size) {
 }
 
 int UdpSocket::ReceiveFrom(Address& from, void* buffer, size_t capacity, int timeoutMs) {
+#ifdef _WIN32
+    if (m_vd) return VDOnline::Receive(from, buffer, capacity, timeoutMs);
+#endif
     if (!IsOpen()) {
         return -1;
     }
